@@ -1,0 +1,65 @@
+// Graphical model for Bernoulli Mixture Model (Senate Voting)
+// Model equations:
+// pi ~ Dir(alpha_1, ..., alpha_K)
+// z_i | pi ~ Cat(pi)                for i = 1,...,N (senators)
+// theta_{kj} ~ Beta(a, b)           for k = 1,...,K and j = 1,...,D (bills)
+// x_{ij} | z_i=k, theta_k ~ Bernoulli(theta_{kj})
+
+digraph Bernoulli_Mixture {
+    rankdir=LR;
+    node [shape=circle, fontsize=12];
+
+    // Hyperparameters (fixed)
+    alpha [label=<&alpha;<sub>1:K</sub>>, shape=plaintext, fontsize=11];
+    a [label="a", shape=plaintext, fontsize=11];
+    b [label="b", shape=plaintext, fontsize=11];
+
+    // Global mixture weights
+    pi [label=<&pi;>];
+
+    // Component parameters inside nested plates
+    // Each component k has D parameters (one per bill j)
+    // Total: K × D parameters θ_{kj}
+    subgraph cluster_components {
+        label=<k = 1,...,K<br/>(components)>;
+        labeljust="r";
+        style=rounded;
+
+        subgraph cluster_bills {
+            label=<j = 1,...,D<br/>(bills)>;
+            labeljust="r";
+            style=rounded;
+
+            theta [label=<&theta;<sub>kj</sub>>];
+        }
+    }
+
+    // Observations inside plate
+    // Each senator i has D votes (one per bill j)
+    // Total: N × D observed votes x_{ij}
+    subgraph cluster_senators {
+        label=<i = 1,...,N<br/>(senators)>;
+        labeljust="r";
+        style=rounded;
+
+        z [label=<z<sub>i</sub>>];
+
+        subgraph cluster_votes {
+            label=<j = 1,...,D<br/>(bills)>;
+            labeljust="r";
+            style=rounded;
+
+            x [label=<x<sub>ij</sub>>, style=filled, fillcolor=gray85];
+        }
+    }
+
+    // Edges
+    alpha -> pi;
+    pi -> z;
+
+    a -> theta;
+    b -> theta;
+
+    theta -> x;
+    z -> x;
+}

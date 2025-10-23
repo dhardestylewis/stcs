@@ -1,0 +1,60 @@
+// Graphical model for Question 2: Gaussian Mixture (Learned Weights & Variances)
+// Model equations:
+// pi ~ Dir(alpha_1, ..., alpha_K)
+// z_i | pi ~ Cat(pi_1, ..., pi_K)   for i = 1,...,N
+// lambda_k ~ Gamma(a_0, b_0)        for k = 1,...,K
+// mu_k | lambda_k ~ N(m_0, (kappa_0 * lambda_k)^{-1})
+// x_i | (z_i=k, mu_k, lambda_k) ~ N(mu_k, lambda_k^{-1})
+
+digraph Q2_GMM {
+    rankdir=LR;
+    node [shape=circle, fontsize=12];
+
+    // Hyperparameters (fixed)
+    alpha [label=<&alpha;<sub>1:K</sub>>, shape=plaintext, fontsize=11];
+    m0 [label=<m<sub>0</sub>>, shape=plaintext, fontsize=11];
+    kappa0 [label=<&kappa;<sub>0</sub>>, shape=plaintext, fontsize=11];
+    a0 [label=<a<sub>0</sub>>, shape=plaintext, fontsize=11];
+    b0 [label=<b<sub>0</sub>>, shape=plaintext, fontsize=11];
+
+    // Global mixture weights
+    pi [label=<&pi;>];
+
+    // Component parameters inside plate
+    // Each component k has its own precision λ_k and mean μ_k
+    // Total: K precision parameters and K mean parameters to learn
+    subgraph cluster_components {
+        label=<k = 1,...,K<br/>(components)>;
+        labeljust="r";
+        style=rounded;
+
+        lambda [label=<&lambda;<sub>k</sub>>];
+        mu [label=<&mu;<sub>k</sub>>];
+    }
+
+    // Observations inside plate
+    // Each observation i has a latent assignment and observed value
+    // Total: N observations x_i and N latent assignments z_i
+    subgraph cluster_observations {
+        label=<i = 1,...,N<br/>(observations)>;
+        labeljust="r";
+        style=rounded;
+
+        z [label=<z<sub>i</sub>>];
+        x [label=<x<sub>i</sub>>, style=filled, fillcolor=gray85];
+    }
+
+    // Edges
+    alpha -> pi;
+    pi -> z;
+
+    a0 -> lambda;
+    b0 -> lambda;
+    lambda -> mu;
+    m0 -> mu;
+    kappa0 -> mu;
+
+    mu -> x;
+    lambda -> x;
+    z -> x;
+}

@@ -1,0 +1,46 @@
+// Graphical model for Question 1: Gaussian Mixture (Fixed Variances)
+// Model equations:
+// z_i | K ~ Cat(1/K, ..., 1/K)     for i = 1,...,N
+// mu_k ~ N(m_0, tau_0^2)           for k = 1,...,K
+// x_i | (z_i=k, mu_k) ~ N(mu_k, sigma_k^2)
+
+digraph Q1_GMM {
+    rankdir=LR;
+    node [shape=circle, fontsize=12];
+
+    // Hyperparameters (fixed)
+    m0 [label=<m<sub>0</sub>>, shape=plaintext, fontsize=11];
+    tau0 [label=<&tau;<sub>0</sub><sup>2</sup>>, shape=plaintext, fontsize=11];
+    sigma [label=<&sigma;<sub>k</sub><sup>2</sup>>, shape=plaintext, fontsize=11];
+    K [label="K", shape=plaintext, fontsize=11];
+
+    // Latent variables and observations inside plates
+    // Each component k has its own mean parameter μ_k
+    // Total: K mean parameters to learn
+    subgraph cluster_components {
+        label=<k = 1,...,K<br/>(components)>;
+        labeljust="r";
+        style=rounded;
+
+        mu [label=<&mu;<sub>k</sub>>];
+    }
+
+    // Each observation i has a latent assignment and observed value
+    // Total: N observations x_i and N latent assignments z_i
+    subgraph cluster_observations {
+        label=<i = 1,...,N<br/>(observations)>;
+        labeljust="r";
+        style=rounded;
+
+        z [label=<z<sub>i</sub>>];
+        x [label=<x<sub>i</sub>>, style=filled, fillcolor=gray85];
+    }
+
+    // Edges
+    K -> z;
+    m0 -> mu;
+    tau0 -> mu;
+    mu -> x;
+    z -> x;
+    sigma -> x;
+}

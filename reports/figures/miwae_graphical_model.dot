@@ -1,0 +1,54 @@
+// Graphical model for Semi-Supervised MIWAE (Manhattan Real Estate)
+// Model equations:
+// Prior: z_i ~ Σ_{k=1}^K π_k · StudentT(μ_k, Σ_k, ν)    for i = 1,...,N
+// Decoder: x_i | z_i ~ p_θ(x | z_i)                      (42-dim features)
+// Price head: y_i | z_i ~ N(f_φ(z_i), σ²_y(z_i))         (log price, 25% missing)
+// Encoder (inference): q_ψ(z_i | x_i, y_i) ≈ p(z_i | x_i, y_i)
+
+digraph MIWAE {
+    rankdir=LR;
+    node [shape=circle, fontsize=12];
+
+    // Hyperparameters (plaintext style consistent with other models)
+    nu [label=<&nu;>, shape=plaintext, fontsize=11];
+    K [label="K", shape=plaintext, fontsize=11];
+    alpha_y [label=<&alpha;<sub>y</sub>> , shape=plaintext, fontsize=11];
+
+    // Global prior / mixture weights
+    pi [label=<&pi;<sub>1:K</sub>>];
+
+    // Component parameters (plate over k)
+    subgraph cluster_components {
+        label=<k = 1,...,K<br/>(components)>;
+        labeljust="r";
+        style=rounded;
+
+        mu_k [label=<&mu;<sub>k</sub>>];
+        Sigma_k [label=<&Sigma;<sub>k</sub>>];
+    }
+
+    // Observation plate (plate over i = 1..N properties)
+    subgraph cluster_observations {
+        label=<i = 1,...,N<br/>(properties)>;
+        labeljust="r";
+        style=rounded;
+
+        z [label=<z<sub>i</sub> &isin; ℝ<sup>3</sup>>];
+        x [label=<x<sub>i</sub> &isin; ℝ<sup>42</sup>>, style=filled, fillcolor=gray85];
+        y [label=<y<sub>i</sub> &isin; ℝ<br/>(log price)>, style=filled, fillcolor=gray85];
+        m [label=<m<sub>i</sub> &isin; {0,1}><br/>(observed?)>, shape=plaintext];
+    }
+
+    // Generative edges
+    K -> pi;
+    pi -> z;
+    mu_k -> z;
+    Sigma_k -> z;
+
+    z -> x [label=<p<sub>&theta;</sub>(x|z)>, fontsize=10];
+    z -> y [label=<p<sub>&phi;</sub>(y|z)>, fontsize=10];
+
+    // Missingness mask influences observation y (dashed)
+    m -> y [style=dashed];
+    alpha_y -> y [style=dashed, color=red];
+}

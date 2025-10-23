@@ -1,0 +1,62 @@
+% fonts
+
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext}
+\usepackage{bm}
+\usepackage{amsthm} % before newtxmath b/c latex
+\usepackage{newtxmath}
+% Use mathalpha with AMS/CM alphabets to avoid requiring MT blackboard fonts
+% which may not be available in some MiKTeX installs.
+\usepackage[bb=ams,cal=cm]{mathalpha}
+
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{thmtools}
+\usepackage{mathtools}
+% allow page breaks within multi-line display math when needed
+\allowdisplaybreaks[3]
+\usepackage[final]{microtype} % improved kerning, protrusion, expansion
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% table readability and fine control
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{threeparttable}
+\usepackage{arydshln}
+\usepackage[table]{xcolor}
+\usepackage{colortbl}
+
+\usepackage{float} % enable [H] placement in figures
+\usepackage{graphicx} % enable \includegraphics for including images
+
+% unicode hygiene: ignore soft hyphen (U+00AD) copied from editors/web
+% prevents intermittent "\\uad" undefined control sequence errors
+\DeclareUnicodeCharacter{00AD}{}
+
+% spacing
+
+\usepackage[parfill]{parskip}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2ex plus 0.2ex minus 0.2ex}
+
+% geometry of the page
+
+\usepackage[
+paper  = letterpaper,
+left   = 0.85in,
+right  = 0.85in,
+top    = 1in,
+bottom = 1in,
+]{geometry}
+
+% Allow more flexibility in line breaking for long equations
+\emergencystretch=6em % was 3em; a bit more stretch to reduce overfull hboxes
+\tolerance=3000
+\hbadness=3000
+
+% references
+
+\usepackage[numbers]{natbib}

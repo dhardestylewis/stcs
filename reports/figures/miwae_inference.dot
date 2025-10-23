@@ -1,0 +1,59 @@
+// MIWAE Inference Network and Training Pipeline
+// Shows the encoder (inference network) q_ψ(z|x,y) and complete training loop
+
+digraph MIWAE_Inference {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Helvetica", fontsize=11];
+
+    // Input
+    node [fillcolor=lightgreen];
+    input [label="Raw Data (N=864k)\n42 features + log(price)\n25% missing prices"];
+
+    // Preprocessing
+    node [fillcolor=lightyellow];
+    preproc1 [label="Price processing: log-transform, outlier detection (IF), clipping"];
+    preproc2 [label="Feature transforms: quantile (33), scaling, imputation"];
+    preproc3 [label="Stratify & rebalance: price-banding, KDE upsampling"];
+
+    // Analysis & final dataset
+    node [fillcolor=lightcyan];
+    analysis [label="Dimensionality & clustering\nLevina-Bickel ID: ~2-3; DP-GMM → K=2"];
+    node [fillcolor=lightgray];
+    final_data [label="Processed Data (N=122k)\n42 features + target\nBalanced classes"];
+
+    // Networks
+    node [fillcolor=lightblue];
+    encoder [label="Encoder q_ψ(z|x,y)\n43 → [21] → (μ_z, σ_z)\nLatent z ∈ ℝ³"];
+
+    node [fillcolor=orange, style="filled,rounded"];
+    latent [label="Latent z (reparam)\nz ~ q_ψ(z|x,y)"];
+
+    decoder [label="Decoder p_θ(x|z)\n3 → [21] → x̂ (42)\nLoss: MSE"];
+    price_head [label="Price head p_φ(y|z)\n3 → [8,4] → (μ_y, σ_y)\nLoss: Gaussian NLL"];
+
+    prior [fillcolor=lightyellow, label="Prior p(z): Student-t Mixture\nK=2, ν=4.0"];
+
+    // Loss boxes
+    loss_recon [fillcolor=pink, label="ℒ_recon(x): MSE\n≈0.983"];
+    loss_kl [fillcolor=plum, label="KL[q||p]\n≈0.071"];
+    loss_price [fillcolor=salmon, label="ℒ_price(y): NLL\n≈1.31 × α=10"];
+    total_loss [fillcolor=red, fontcolor=white, label="Total: ℒ_recon + β·KL + α·ℒ_price\nFinal ≈14.18"];
+
+    output [fillcolor=lightgreen, label="Outputs: imputed y, embeddings z, uncertainties"];
+
+    // Flow
+    input -> preproc1 -> preproc2 -> preproc3 -> analysis -> final_data;
+    final_data -> encoder -> latent;
+
+    latent -> decoder -> loss_recon;
+    latent -> price_head -> loss_price;
+
+    prior -> loss_kl [style=dashed];
+    encoder -> loss_kl;
+
+    loss_recon -> total_loss;
+    loss_kl -> total_loss;
+    loss_price -> total_loss;
+
+    total_loss -> output [label="backprop & optimizer"];
+}

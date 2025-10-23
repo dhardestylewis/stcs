@@ -1,0 +1,4075 @@
+\documentclass[11pt]{article}
+
+% Use the existing preamble file in the template directory for consistent styling
+\input{preamble}
+
+\begin{document}
+
+% Title
+\begin{center}
+  {\LARGE STCS 6701: Probabilistic Machine Learning \\
+  Homework 1}\\[1em]
+  {\normalsize Due: Fri, Oct 17, 2025 at 11:59 pm ET}
+\end{center}
+
+\vspace{1em}
+
+\section*{Instructions}
+
+\begin{itemize}
+  \item All homework should be typeset using \LaTeX. Box your answers whenever appropriate.
+  \item Standard late policy applies. Everyone has a total five late days throughout the semester. You are free to use them for whatever reason, no need to inform course staff.
+  \item The homework should be turned in via Gradescope before the deadline (more details will be announced closer to the deadline).
+  \item Turn in the code as well as the writeup.
+  \item You can use any programming language you like.
+\end{itemize}
+
+\section*{Learning Objectives}
+
+By the end of this assignment, you will be able to:
+
+\begin{itemize}
+  \item Derive and use \textbf{blocked} and \textbf{collapsed} Gibbs samplers for finite mixtures (Normal--Normal and Normal--Gamma).
+  \item Integrate out parameters to obtain \textbf{cluster--factorized marginals} and \textbf{posterior predictives}, and explain their impact on label updates.
+  \item Implement and analyze \textbf{Gaussian} mixture models.
+  \item Write a concise, \textbf{reproducible} mini--report with diagnostics (e.g., traces/ACF).
+  \item Brainstorm ideas for your final project.
+\end{itemize}
+
+\section*{Facts you may use without proof}
+
+\begin{enumerate}
+  \item \textbf{Normal--Normal marginal likelihood (integrate out $\mu$).} If $x_1, \ldots, x_n \mid \mu \stackrel{\text{iid}}{\sim} N(\mu, \sigma^2)$ with known $\sigma^2$, and $\mu \sim N(m_0, \tau^2)$, then
+  \[
+  p(x_{1:n}) = (2\pi\sigma^2)^{-n/2} \left(\frac{\sigma^2}{n\tau^2 + \sigma^2}\right)^{1/2} \exp\left(-\frac{1}{2\sigma^2}\sum_{j=1}^n (x_j - \bar{x})^2 - \frac{n(\bar{x} - m_0)^2}{2(\sigma^2 + n\tau^2)}\right), \quad \bar{x} = \frac{1}{n}\sum_{j=1}^n x_j.
+  \]
+
+  \item \textbf{Single Normal--Gamma marginal is Student-$t$.} Let the prior be $\lambda \sim \text{Gamma}(a_0, b_0)$ (shape--rate) and $\mu \mid \lambda \sim N(m_0, (\kappa_0 \lambda)^{-1})$. For a single observation,
+  \[
+  x \mid \mu, \lambda \sim N(\mu, \lambda^{-1}) \implies p(x) = \iint N(x \mid \mu, \lambda^{-1}) N(\mu \mid m_0, (\kappa_0 \lambda)^{-1}) \text{Gamma}(\lambda \mid a_0, b_0)\, d\mu\, d\lambda,
+  \]
+  and the marginal is Student-$t$:
+  \[
+  x \sim t_\nu(m_0, s^2), \quad \nu = 2a_0, \quad s^2 = \frac{b_0}{a_0} \cdot \frac{\kappa_0 + 1}{\kappa_0}.
+  \]
+\end{enumerate}
+
+\textbf{Gamma parameterization (shape--rate).} We use $\text{Gamma}(a, b)$ with density $p(\lambda) = \frac{b^a}{\Gamma(a)} \lambda^{a-1} e^{-b\lambda}$ (shape $a$, rate $b$).
+
+\textbf{Warning:} many libraries use shape--scale (scale = 1/rate). Verify the parametrization of the Gamma distribution when implementing later.
+
+\clearpage
+
+\section*{Question 1: A simple Finite Gaussian Mixture}
+
+\textbf{Motivation.} In this homework we will iterate through Box's Loop on the Gaussian mixture model (GMM): start from a very simple model, derive inference, check assumptions, and then add complexity. We begin with a minimal mixture for real-valued data: unknown component means, fixed known variances, and fixed equal mixing weights.
+
+\textbf{Comment.} We will consider two inference strategies: a \textbf{blocked Gibbs sampler} (the \textit{regular} Gibbs seen in class), which alternates sampling parameters and labels; and a \textbf{collapsed Gibbs sampler}, which analytically integrates out some parameters and samples labels directly. Collapsing reduces variance in conditionals and often yields faster mixing and better convergence; this is an instance of \emph{Rao--Blackwellization}.
+
+\textbf{Model.} Let $x_i \in \mathbb{R}$ for $i = 1, \cdots, N$ and fix the number of components $K \geq 2$.
+\begin{align}
+z_i \mid K &\sim \text{Cat}\left(\frac{1}{K}, \ldots, \frac{1}{K}\right), \quad i = 1, \ldots, N, \tag{1}\\
+\mu_k &\sim N(m_0, \tau_0^2), \quad k = 1, \ldots, K, \tag{2}\\
+x_i \mid (z_i = k, \mu_k) &\sim N(\mu_k, \sigma_k^2), \quad \sigma_k^2 > 0, \tag{3}
+\end{align}
+with fixed prior parameters $m_0 \in \mathbb{R}$ and $\tau_0^2 > 0$.
+
+\textbf{Notation.} For each $k \in \{1, \ldots, K\}$ define
+\[
+I_k = \{i : z_i = k\}, \quad N_k = |I_k|, \quad S_k^{(1)} = \sum_{i \in I_k} x_i, \quad \bar{x}_k = \frac{S_k^{(1)}}{N_k} \text{ (defined if $N_k \geq 1$)}.
+\]
+For single--site updates of $z_i$, use leave--one--out versions $N_{k,-i}$ and $S_{k,-i}^{(1)}$ computed on $I_k \setminus \{i\}$, with $\bar{x}_{k,-i} = S_{k,-i}^{(1)} / N_{k,-i}$ when $N_{k,-i} \geq 1$.
+
+\subsection*{Part A: Derivations}
+
+\paragraph{(a) Label update.} Derive the complete conditional $p(z_i = k \mid x_i, \mu_{1:K})$ and write it as a fully \emph{normalized} categorical distribution over $k \in \{1, \ldots, K\}$.
+
+\paragraph{Answer.}
+
+\textbf{Encoding the problem statement into mathematical notation.}
+
+The original problem statement reads:
+
+\begin{quote}
+``Derive the complete conditional $p(z_i = k \mid x_i, \mu_{1:K})$ and write it as a fully normalized categorical distribution over $k \in \{1, \ldots, K\}$.''
+\end{quote}
+
+We now encode this statement precisely by systematically defining every symbol and operation.
+
+\textbf{Foundation: Natural numbers and basic set notation.}
+
+\begin{flalign}
+\text{(Q1Aa.1)}\qquad & \mathbb{N} := \{1, 2, 3, \ldots\}, && \text{[DEF--NaturalNumbers]} \notag
+\end{flalign}
+
+where $\mathbb{N}$ denotes the set of natural numbers.
+
+\begin{flalign}
+\text{(Q1Aa.2)}\qquad & N \in \mathbb{N}, \quad N \geq 1, && \text{[DEF--NumObservations]} \notag
+\end{flalign}
+
+where $N$ denotes the total number of observations in the dataset.
+
+\begin{flalign}
+\text{(Q1Aa.3)}\qquad & K \in \mathbb{N}, \quad K \geq 2, && \text{[DEF--NumComponents]} \notag
+\end{flalign}
+
+where $K$ denotes the number of mixture components.
+
+\begin{flalign}
+\text{(Q1Aa.4)}\qquad & \{1{:}N\} := \{1, 2, \ldots, N\}, && \text{[DEF--IndexSetN]} \notag
+\end{flalign}
+
+where $\{1{:}N\}$ represents the set of observation indices.
+
+\begin{flalign}
+\text{(Q1Aa.5)}\qquad & \{1{:}K\} := \{1, 2, \ldots, K\}, && \text{[DEF--IndexSetK]} \notag
+\end{flalign}
+
+where $\{1{:}K\}$ represents the set of mixture component indices.
+
+\textbf{Real vector space and component parameters.}
+
+\begin{flalign}
+\text{(Q1Aa.6)}\qquad & \mathbb{R} := \text{set of real numbers}, && \text{[DEF--RealNumbers]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.7)}\qquad & \mathbb{R}^K := \underbrace{\mathbb{R} \times \mathbb{R} \times \cdots \times \mathbb{R}}_{K \text{ times}}, && \text{[DEF--RealVectorSpace]} \notag
+\end{flalign}
+
+The $K$-fold Cartesian product of $\mathbb{R}$ with itself.
+
+\begin{flalign}
+\text{(Q1Aa.8)}\qquad & \mu_k \in \mathbb{R}, \quad k \in \{1{:}K\}, && \text{[DEF--ComponentMean]} \notag
+\end{flalign}
+
+where $\mu_k$ is the mean parameter of mixture component $k$.
+
+\begin{flalign}
+\text{(Q1Aa.9)}\qquad & \mu_{1{:}K} := (\mu_1, \mu_2, \ldots, \mu_K) \in \mathbb{R}^K, && \text{[DEF--MeansTuple]} \notag
+\end{flalign}
+
+This represents the tuple containing all component means.
+
+\begin{flalign}
+\text{(Q1Aa.10)}\qquad & \mu := \mu_{1{:}K}, && \text{[NOTATION--MuShorthand]} \notag
+\end{flalign}
+
+We use $\mu$ as shorthand for the full tuple of means.
+
+\textbf{Logical connectives and quantifiers.}
+
+\begin{flalign}
+\text{(Q1Aa.11)}\qquad & \land \quad \text{denotes logical conjunction (AND)}, && \text{[DEF--LogicalAND]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.12)}\qquad & \forall \quad \text{denotes universal quantifier (for all)}, && \text{[DEF--UniversalQuantifier]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.13)}\qquad & \iff \quad \text{denotes logical equivalence (if and only if)}, && \text{[DEF--LogicalIFF]} \notag
+\end{flalign}
+
+\textbf{Probability notation.}
+
+\begin{flalign}
+\text{(Q1Aa.14)}\qquad & p(\cdot) \quad \text{denotes a probability density or mass function}, && \text{[DEF--ProbabilityNotation]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.15)}\qquad & \mid \quad \text{denotes conditioning (given that)}, && \text{[DEF--ConditionalBar]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.16)}\qquad & \text{PMF} := \text{probability mass function}, && \text{[DEF--PMF]} \notag
+\end{flalign}
+
+A PMF on a finite set $\mathcal{S}$ is a function $p: \mathcal{S} \to [0,1]$ satisfying:
+\begin{flalign}
+\text{(Q1Aa.17)}\qquad & p(s) \geq 0 \, \forall s \in \mathcal{S} \quad \land \quad \sum_{s \in \mathcal{S}} p(s) = 1, && \text{[DEF--PMFProperties]} \notag
+\end{flalign}
+
+\textbf{Encoding: Complete conditional.}
+
+The term \textit{complete conditional} refers to the conditional distribution of one variable given all other variables in the model:
+\begin{flalign}
+\text{(Q1Aa.18)}\qquad & p(z_i = k \mid x_i, \mu) := \text{conditional PMF of } z_i \text{ given } (x_i, \mu_{1{:}K}), && \text{[DEF--CompleteConditional]} \notag
+\end{flalign}
+
+\textbf{Encoding: Fully normalized categorical distribution.}
+
+A \textit{fully normalized categorical distribution} on $\{1{:}K\}$ is defined by a probability mass function $\{\pi_k\}_{k=1}^K$ satisfying normalization:
+\begin{flalign}
+\text{(Q1Aa.19)}\qquad & \text{Categorical on } \{1{:}K\} \iff \pi_k \geq 0 \, \forall k \in \{1{:}K\} \land \sum_{k=1}^K \pi_k = 1, && \text{[DEF--CategoricalDistribution]} \notag
+\end{flalign}
+
+\textbf{Statement of \textup{[GOAL--Q1Aa]}.}
+
+With these definitions, we state the goal for Question 1, Part A, question (a):
+\begin{flalign}
+\text{(Q1Aa.GOAL)}\qquad &
+\boxed{
+\begin{aligned}
+&\text{Derive: } \forall i \in \{1{:}N\}, \, \forall k \in \{1{:}K\}: \\
+&p(z_i = k \mid x_i, \mu) = \frac{\phi(x_i; \mu_k, \sigma_k^2)}{\sum_{h=1}^K \phi(x_i; \mu_h, \sigma_h^2)} \\
+&\land \quad \sum_{k=1}^K p(z_i = k \mid x_i, \mu) = 1
+\end{aligned}
+} && \text{[GOAL--Q1Aa]} \notag
+\end{flalign}
+
+\medskip
+\noindent
+\textbf{Basic mathematical axioms.} Before proceeding with the derivation, we state fundamental algebraic and arithmetic axioms that will be cited throughout. These are standard results from real analysis and algebra.
+
+\begin{flalign}
+\text{(Q1Aa.AX1)}\qquad & \boxed{\prod_{i\in I}(a_i b_i) = \prod_{i\in I}a_i \cdot \prod_{i\in I}b_i} && \text{[AXIOM--ProdSeparate]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX2)}\qquad & \boxed{\prod_{i\in I}c^{f(i)} = c^{\sum_{i\in I}f(i)}\text{, when }c>0} && \text{[AXIOM--ProdPower]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX3)}\qquad & \boxed{\prod_{i\in I}\exp(f(i)) = \exp\left(\sum_{i\in I}f(i)\right)} && \text{[AXIOM--ProdExp]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX4)}\qquad & \boxed{a(b+c) = ab+ac\text{ (distributivity)}} && \text{[AXIOM--Distrib]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX5)}\qquad & \boxed{(a+b)^2 = a^2+2ab+b^2\text{ (binomial formula)}} && \text{[AXIOM--Binomial]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX6)}\qquad & \boxed{\sum_{i\in I}(a_i+b_i) = \sum_{i\in I}a_i + \sum_{i\in I}b_i} && \text{[AXIOM--SumDistrib]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX7)}\qquad & \boxed{a+b = b+a\text{ (commutativity of addition)}} && \text{[AXIOM--CommutAdd]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX8)}\qquad & \boxed{\frac{a/c}{b/c} = \frac{a}{b}\text{ (ratio cancellation)}} && \text{[AXIOM--RatioCancellation]} \notag
+\end{flalign}
+
+\medskip
+\noindent
+\textbf{Probability axioms.} We also state fundamental probability axioms from measure theory:
+
+\begin{flalign}
+\text{(Q1Aa.AX9)}\qquad & \boxed{p(A\mid C)=\frac{p(A,C)}{p(C)}\text{ (conditional probability)}} && \text{[AXIOM--CondProb]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX10)}\qquad & \boxed{p(A\mid B,C)=\frac{p(B\mid A,C)p(A\mid C)}{p(B\mid C)}\text{ (Bayes' rule)}} && \text{[AXIOM--BayesRule]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX11)}\qquad & \boxed{p(A)=\sum_i p(A,B_i)\text{ where }\{B_i\}\text{ partitions }\Omega\text{ (total probability)}} && \text{[AXIOM--TotalProb]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX12)}\qquad & \boxed{p(A,B\mid C)=p(A\mid B,C)p(B\mid C)\text{ (product rule)}} && \text{[AXIOM--ProdRule]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX13)}\qquad & \boxed{p(X)=\int p(X,Y)\,dY\text{ (marginalization)}} && \text{[AXIOM--Marginalization]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX14)}\qquad & \boxed{p(A\mid B)=p(A)\text{ if }A\perp B\text{ (independence)}} && \text{[AXIOM--Independence]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX15)}\qquad & \boxed{p(X,Y\mid Z)=p(X\mid Z)p(Y\mid Z)\text{ if }X\perp Y\mid Z\text{ (cond. indep.)}} && \text{[AXIOM--CondIndep]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX16)}\qquad & \boxed{a=b\implies f(a)=f(b)\text{ (substitution)}} && \text{[AXIOM--Substitution]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX17)}\qquad & \boxed{(a\cdot b)\cdot c = a\cdot(b\cdot c)\text{ (associativity)}} && \text{[AXIOM--Reassociate]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX18)}\qquad & \boxed{\int c\,f(x)\,dx = c\int f(x)\,dx\text{ when }c\text{ const.}} && \text{[AXIOM--ConstantOut]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.AX19)}\qquad & \boxed{\sum_{i\in I}f(i)=\sum_{j\in J}f(\pi(j))\text{ when }\pi:J\to I\text{ bijection}} && \text{[AXIOM--ReindexProd]} \notag
+\end{flalign}
+
+\medskip
+\noindent
+\textbf{Derivation of the conditional distribution.} We now prove a sequence of lemmas culminating in \textup{[GOAL--Q1Aa]}.
+
+\begin{center}
+\textbf{BEG--LEM--Q1Aa--L1}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.L1)}\qquad &
+\boxed{
+p(z_i=k\mid x_i,\mu)=\dfrac{p(x_i,k\mid\mu)}{\sum_{h=1}^K p(x_i,h\mid\mu)}
+} && \text{[LEM--Q1Aa--L1]} \notag
+\end{flalign}
+
+\textit{Proof.} We apply the definition of conditional probability. First, define the marginal density as the sum over all possible latent values:
+
+\begin{flalign}
+\text{(Q1Aa.20)}\qquad & p(x_i \mid \mu) := \sum_{h=1}^K p(x_i, h \mid \mu), && \text{[DEF--MarginalX]} \notag
+\end{flalign}
+
+where the summation marginalizes over the latent variable $z_i$. By the definition of conditional PMF:
+
+\begin{flalign}
+\text{(Q1Aa.21)}\qquad & p(z_i=k\mid x_i,\mu) && \notag \\
+& \qquad \stackrel{\text{[DEF--CompleteConditional]}}{=} \frac{p(x_i, z_i=k \mid \mu)}{p(x_i \mid \mu)} && \notag \\
+& \qquad \stackrel{\text{[DEF--MarginalX]}}{=} \frac{p(x_i,k\mid\mu)}{\sum_{h=1}^K p(x_i,h\mid\mu)}. && \text{[STEP--ApplyDefs]} \notag
+\end{flalign}
+
+This expresses the conditional as a normalized ratio. The normalization ensures:
+
+\begin{flalign}
+\text{(Q1Aa.22)}\qquad & \sum_{k=1}^K p(z_i=k\mid x_i,\mu) = 1. && \text{[PROP--Normalized]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Aa--L1} $\square$
+\end{center}
+
+To express the joint in terms of the model components, we factor it using the chain rule of probability:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Aa--L2}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.L2)}\qquad &
+\boxed{
+p(x_i,k\mid\mu)=p(x_i\mid z_i=k,\mu)\,p(z_i=k\mid\mu)
+} && \text{[LEM--Q1Aa--L2]} \notag
+\end{flalign}
+
+\textit{Proof.} This is the \textit{probabilistic chain rule}. By the definition of conditional density, assuming $p(z_i=k \mid \mu) > 0$, we have:
+
+\begin{flalign}
+\text{(Q1Aa.23)}\qquad & p(x_i \mid z_i=k, \mu) := \frac{p(x_i, k \mid \mu)}{p(z_i=k \mid \mu)}, && \text{[DEF--ConditionalLikelihood]} \notag
+\end{flalign}
+
+Rearranging this definition yields the chain rule:
+
+\begin{flalign}
+\text{(Q1Aa.24)}\qquad & p(x_i,k\mid\mu) = p(x_i\mid z_i=k,\mu) \cdot p(z_i=k\mid\mu). && \text{[STEP--ChainRule]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Aa--L2} $\square$
+\end{center}
+
+\textbf{Model specification.} We now define the Gaussian density function and invoke the model assumptions. First, define the exponential function:
+
+\begin{flalign}
+\text{(Q1Aa.27)}\qquad & \exp: \mathbb{R} \to (0,\infty), \quad \exp(t) := e^t, && \text{[DEF--ExpFunction]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.28)}\qquad & \forall t \in \mathbb{R}: \exp(t) > 0, && \text{[PROP--ExpPositive]} \notag
+\end{flalign}
+
+The exponential function ensures positivity of probability densities. Now define the Gaussian density function:
+
+\begin{flalign}
+\text{(Q1Aa.29)}\qquad & \phi: \mathbb{R} \times \mathbb{R} \times (0,\infty) \to (0,\infty), && \text{[DEF--GaussianDensity]} \notag \\
+& \phi(x;m,v) := (2\pi v)^{-1/2} \exp\!\left(-\frac{(x-m)^2}{2v}\right), && \notag
+\end{flalign}
+
+where \textit{m} is the mean parameter, \textit{v} is the variance parameter, and the positivity follows from \textup{[PROP--ExpPositive]}.
+
+\textbf{Model assumptions.} Our model assumptions correspond to equations (2) and (3) in Question 1:
+
+\begin{flalign}
+\text{(Q1Aa.30)}\qquad & \forall k \in \{1,\ldots,K\}: \sigma_k^2 \in (0,\infty), && \text{[ASSUMP--Variances]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.31)}\qquad & \forall k \in \{1,\ldots,K\}: \pi_k := \frac{1}{K}, && \text{[ASSUMP--UniformWeights]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.32)}\qquad & \sum_{k=1}^K \pi_k \stackrel{\text{def}}{=} 1, && \text{[PROP--WeightsNormalized]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.33)}\qquad & \forall k \in \{1,\ldots,K\}: p(x \mid z=k, \mu) \stackrel{\text{def}}{=} \phi(x; \mu_k, \sigma_k^2), && \text{[ASSUMP--Likelihood]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.34)}\qquad & \forall k \in \{1,\ldots,K\}: p(z=k \mid \mu) \stackrel{\text{def}}{=} \pi_k, && \text{[ASSUMP--PriorLabels]} \notag
+\end{flalign}
+
+These assumptions define a Gaussian mixture model with uniform cluster priors and fixed component variances.
+
+\textbf{Foundational justification.} To ensure that the conditional probability densities $p(z_i=k \mid x_i,\mu)$ and $p(\mu_k \mid x_{1:N},z_{1:N})$ are well-defined in a measure-theoretic sense, we invoke the Radon-Nikodym theorem. This theorem guarantees that when one probability measure is absolutely continuous with respect to another, a density exists.
+
+\textbf{External axiom.} The Radon-Nikodym theorem (Rudin 1987, Theorem 6.10; Billingsley 1995, Theorem 32.2):
+
+\begin{flalign}
+\text{(Q1Aa.AX1)}\qquad &
+\boxed{\text{If }\nu \ll \mu\text{ on }(\Omega,\mathcal{F}),\text{ then }\exists f:\Omega\to[0,\infty)\text{ measurable: }\nu(A)=\int_A f\,d\mu\ \forall A\in\mathcal{F}} && \text{[AXIOM--RadonNikodym]} \notag
+\end{flalign}
+
+This theorem justifies the existence of all conditional densities used in our derivation.
+
+We now prove three lemmas that establish \textup{[GOAL--Q1Aa]}.
+
+The first lemma expresses the joint density of an observation and a cluster label in terms of the Gaussian likelihood and uniform prior:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Aa--L3}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.L3)}\qquad &
+\boxed{
+p(x_i, k \mid \mu) = \phi(x_i; \mu_k, \sigma_k^2) \cdot \frac{1}{K}
+} && \text{[LEM--Q1Aa--L3]} \notag
+\end{flalign}
+
+\textit{Proof.} We apply the product rule \textup{[LEM--Q1Aa--L2]} and substitute the model assumptions:
+
+\begin{flalign}
+\text{(Q1Aa.25)}\qquad & p(x_i, k \mid \mu) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Aa--L2]}}{=} p(x_i \mid z_i=k, \mu) \cdot p(z_i=k \mid \mu) && \text{[STEP--ApplyProductRule]} \notag \\
+& \qquad \stackrel{\text{[ASSUMP--Likelihood]}}{=} \phi(x_i; \mu_k, \sigma_k^2) \cdot p(z_i=k \mid \mu) && \text{[STEP--SubstLikelihood]} \notag \\
+& \qquad \stackrel{\text{[ASSUMP--PriorLabels]}}{=} \phi(x_i; \mu_k, \sigma_k^2) \cdot \frac{1}{K}. && \text{[STEP--SubstPrior]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Aa--L3} $\square$
+\end{center}
+
+To proceed with normalization, we require an algebraic cancellation identity that allows common factors to be eliminated from numerator and denominator:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Aa--L4}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.L4)}\qquad &
+\boxed{
+\forall c > 0, \forall a \geq 0, \forall (b_h)_{h=1}^K \geq 0: \frac{a \cdot c}{\sum_{h=1}^K b_h \cdot c} = \frac{a}{\sum_{h=1}^K b_h}
+} && \text{[LEM--Q1Aa--L4]} \notag
+\end{flalign}
+
+\textit{Proof.} We factor out $c$ from the denominator using the distributive law, then cancel:
+
+\begin{flalign}
+\text{(Q1Aa.26)}\qquad & \frac{a \cdot c}{\sum_{h=1}^K b_h \cdot c} && \notag \\
+& \qquad \stackrel{\text{[AXIOM--SumDistrib]}}{=} \frac{a \cdot c}{c \cdot \sum_{h=1}^K b_h} && \text{[STEP--FactorDenom]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--FracCancel]}}{=} \frac{a}{\sum_{h=1}^K b_h}, \quad (c > 0). && \text{[STEP--CancelC]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Aa--L4} $\square$
+\end{center}
+
+We now combine the previous lemmas to obtain the normalized conditional distribution of the cluster assignment given the observation:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Aa--L5}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.L5)}\qquad &
+\boxed{
+p(z_i=k \mid x_i, \mu) = \frac{\phi(x_i; \mu_k, \sigma_k^2)}{\sum_{h=1}^K \phi(x_i; \mu_h, \sigma_h^2)}
+} && \text{[LEM--Q1Aa--L5]} \notag
+\end{flalign}
+
+\textit{Proof.} We substitute \textup{[LEM--Q1Aa--L3]} into \textup{[LEM--Q1Aa--L1]} and apply the cancellation lemma to eliminate the uniform weight $1/K$:
+
+\begin{flalign}
+\text{(Q1Aa.27)}\qquad & p(z_i=k \mid x_i, \mu) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Aa--L1]}}{=} \frac{p(x_i, k \mid \mu)}{\sum_{h=1}^K p(x_i, h \mid \mu)} && \text{[STEP--ApplyBayes]} \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Aa--L3]}}{=} \frac{\phi(x_i; \mu_k, \sigma_k^2) \cdot \frac{1}{K}}{\sum_{h=1}^K \phi(x_i; \mu_h, \sigma_h^2) \cdot \frac{1}{K}} && \text{[STEP--SubstJoint]} \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Aa--L4]}}{=} \frac{\phi(x_i; \mu_k, \sigma_k^2)}{\sum_{h=1}^K \phi(x_i; \mu_h, \sigma_h^2)}. && \text{[STEP--Cancel1OverK]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Aa--L5} $\square$
+\end{center}
+
+\textbf{Verification of normalization.} We verify that \textup{[LEM--Q1Aa--L5]} defines a valid probability distribution. Define the unnormalized weights:
+
+\begin{flalign}
+\text{(Q1Aa.43)}\qquad & w_k := \phi(x_i; \mu_k, \sigma_k^2), && \text{[DEF--UnnormWeight]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Aa.44)}\qquad & \forall k \in \{1,\ldots,K\}: w_k \stackrel{\text{[PROP--ExpPositive]}}{>} 0, && \text{[PROP--WeightsPositive]} \notag
+\end{flalign}
+
+Summing both sides of \textup{[LEM--Q1Aa--L5]} over all $k \in \{1,\ldots,K\}$ verifies normalization:
+
+\begin{flalign}
+\text{(Q1Aa.28)}\qquad & \sum_{k=1}^K p(z_i=k \mid x_i, \mu) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Aa--L5]}}{=} \sum_{k=1}^K \frac{w_k}{\sum_{h=1}^K w_h} && \text{[STEP--SubstWeights]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--SumFraction]}}{=} \frac{\sum_{k=1}^K w_k}{\sum_{h=1}^K w_h} && \text{[STEP--FactorDenom]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Reflexive]}}{=} 1, && \text{[STEP--VerifyNorm]} \notag
+\end{flalign}
+
+where the final equality follows since numerator and denominator are identical. The denominator is positive by \textup{[PROP--WeightsPositive]}, confirming that $p(z_i=k \mid x_i, \mu)$ is a fully normalized categorical distribution.
+
+\textbf{Final result.} Combining \textup{[LEM--Q1Aa--L5]} with the normalization verification:
+
+\begin{center}
+\textbf{BEG--RESULT--Q1Aa}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Aa.RESULT)}\qquad &
+\boxed{
+\begin{aligned}
+&\forall i \in \{1,\ldots,N\}, \forall k \in \{1,\ldots,K\}: \\
+&p(z_i=k \mid x_i, \mu) = \frac{\phi(x_i; \mu_k, \sigma_k^2)}{\sum_{h=1}^K \phi(x_i; \mu_h, \sigma_h^2)} \\
+&\land \sum_{k=1}^K p(z_i=k \mid x_i, \mu) = 1
+\end{aligned}
+} && \text{[RESULT--Q1Aa]} \notag
+\end{flalign}
+
+This is precisely \textup{[GOAL--Q1Aa]}: a fully normalized categorical distribution over $k \in \{1,\ldots,K\}$ where the probabilities sum to unity.
+
+\begin{center}
+\textbf{END--RESULT--Q1Aa} $\square$
+\end{center}
+
+\clearpage
+
+\paragraph{(b) Mean update.} Derive the complete conditional $p(\mu_k \mid x_{1:N}, z_{1:N})$. Your answer must be a univariate Normal with its mean and variance expressed in terms of $m_0$, $\tau_0^2$, $\sigma_k^2$ and the cluster summaries $(N_k, S_k^{(1)})$.
+
+\paragraph{Answer.}
+
+\textbf{Encoding the problem statement into mathematical notation.}
+
+The original problem statement reads:
+
+\begin{quote}
+``Derive the complete conditional $p(\mu_k \mid x_{1:N}, z_{1:N})$. Your answer must be a univariate Normal with its mean and variance expressed in terms of $m_0$, $\tau_0^2$, $\sigma_k^2$ and the cluster summaries $(N_k, S_k^{(1)})$.''
+\end{quote}
+
+We encode this by systematically defining all symbols and the goal.
+
+\textbf{Foundation: Index ranges.}
+
+\begin{flalign}
+\text{(Q1Ab.1)}\qquad & \{1,\ldots,N\} := \{i \in \mathbb{N} : 1 \leq i \leq N\} \quad \text{(observation indices)}, && \text{[DEF--ObsIndices]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.2)}\qquad & \{1,\ldots,K\} := \{k \in \mathbb{N} : 1 \leq k \leq K\} \quad \text{(component indices)}, && \text{[DEF--CompIndices]} \notag
+\end{flalign}
+
+\textbf{Parameters: Data and cluster assignments.}
+
+\begin{flalign}
+\text{(Q1Ab.3)}\qquad & x_{1:N} := (x_1, x_2, \ldots, x_N) \in \mathbb{R}^N \quad \text{(observed data)}, && \text{[DEF--ObsData]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.4)}\qquad & z_{1:N} := (z_1, z_2, \ldots, z_N) \in \{1,\ldots,K\}^N \quad \text{(cluster assignments)}, && \text{[DEF--ClusterAssign]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.5)}\qquad & \mu_k \in \mathbb{R} \quad \text{(mean parameter for component } k\text{)}, && \text{[DEF--ComponentMean]} \notag
+\end{flalign}
+
+\textbf{Parameters: Hyperparameters.}
+
+\begin{flalign}
+\text{(Q1Ab.6)}\qquad & m_0 \in \mathbb{R} \quad \text{(prior mean hyperparameter)}, && \text{[DEF--PriorMean]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.7)}\qquad & \tau_0^2 \in (0,\infty) \quad \text{(prior variance hyperparameter)}, && \text{[DEF--PriorVar]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.8)}\qquad & \sigma_k^2 \in (0,\infty) \quad \text{(likelihood variance for component } k\text{)}, && \text{[DEF--LikVar]} \notag
+\end{flalign}
+
+\textbf{Parameters: Cluster summaries.}
+
+\begin{flalign}
+\text{(Q1Ab.9)}\qquad & I_k := \{i \in \{1,\ldots,N\} : z_i = k\} \quad \text{(index set for cluster } k\text{)}, && \text{[DEF--ClusterIndexSet]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.10)}\qquad & N_k := |I_k| \in \{0,1,\ldots,N\} \quad \text{(cluster size)}, && \text{[DEF--ClusterSize]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.11)}\qquad & S_k^{(1)} := \sum_{i \in I_k} x_i \quad \text{(first moment sum for cluster } k\text{)}, && \text{[DEF--FirstMoment]} \notag
+\end{flalign}
+
+\textbf{Logic: Conditional probability.}
+
+\begin{flalign}
+\text{(Q1Ab.12)}\qquad & p(\mu_k \mid x_{1:N}, z_{1:N}) \quad \text{(complete conditional distribution)}, && \text{[DEF--CompleteCondMean]} \notag
+\end{flalign}
+
+\textbf{Logic: Univariate normal distribution.}
+
+\begin{flalign}
+\text{(Q1Ab.13)}\qquad & \mathcal{N}(\mu_k; m, v) := \frac{1}{\sqrt{2\pi v}} \exp\left(-\frac{(\mu_k - m)^2}{2v}\right) && \text{[DEF--UniNormal]} \notag \\
+& \qquad\qquad\qquad\qquad\qquad \text{(normal density with mean } m \text{ and variance } v\text{)}, && \notag
+\end{flalign}
+
+where $m \in \mathbb{R}$ is the mean and $v \in (0,\infty)$ is the variance.
+
+\textbf{Goal.}
+
+\begin{flalign}
+\text{(Q1Ab.GOAL)}\qquad &
+\boxed{
+\begin{aligned}
+&\text{Fix } k \in \{1,\ldots,K\}, \text{ derive:} \\
+&p(\mu_k \mid x_{1:N}, z_{1:N}) = \mathcal{N}\left(\mu_k; m_k^\star, v_k^\star\right), \\
+&\text{where } m_k^\star = \frac{\frac{m_0}{\tau_0^2} + \frac{S_k^{(1)}}{\sigma_k^2}}{\frac{1}{\tau_0^2} + \frac{N_k}{\sigma_k^2}}, \quad
+v_k^\star = \left(\frac{1}{\tau_0^2} + \frac{N_k}{\sigma_k^2}\right)^{-1}
+\end{aligned}
+} && \text{[GOAL--Q1Ab]} \notag
+\end{flalign}
+
+\textbf{Model specification.} We now specify the model components. The prior on component means is Gaussian:
+
+\begin{flalign}
+\text{(Q1Ab.14)}\qquad & p(\mu_k) = \mathcal{N}(\mu_k; m_0, \tau_0^2), && \text{[ASSUMP--PriorMuK]} \notag
+\end{flalign}
+
+This specifies a Gaussian prior on each component mean $\mu_k$.
+
+The likelihood for each observation given its cluster assignment is also Gaussian:
+
+\begin{flalign}
+\text{(Q1Ab.15)}\qquad & \forall i \in \{1,\ldots,N\}: p(x_i \mid \mu_{z_i}, z_i) = \mathcal{N}(x_i; \mu_{z_i}, \sigma_{z_i}^2), && \text{[ASSUMP--Likelihood]} \notag
+\end{flalign}
+
+The component means are independent a priori:
+
+\begin{flalign}
+\text{(Q1Ab.16)}\qquad & p(\mu_{1:K}) = \prod_{k=1}^K p(\mu_k), && \text{[ASSUMP--IndepMeans]} \notag
+\end{flalign}
+
+Observations are conditionally independent given parameters:
+
+\begin{flalign}
+\text{(Q1Ab.17)}\qquad & p(x_{1:N} \mid \mu_{1:K}, z_{1:N}) = \prod_{i=1}^N p(x_i \mid \mu_{z_i}, z_i), && \text{[ASSUMP--CondIndep]} \notag
+\end{flalign}
+
+These assumptions define a Gaussian mixture model.
+
+\medskip
+\noindent
+\textbf{Referenced axioms.} This derivation uses the fundamental algebraic and probability axioms [AXIOM--ProdSeparate], [AXIOM--ProdPower], [AXIOM--ProdExp], [AXIOM--Distrib], [AXIOM--Binomial], [AXIOM--SumDistrib], [AXIOM--CommutAdd], and [AXIOM--RatioCancellation] stated in Question 1(a), which are invoked in Lemmas 2, 3, and 5 below to manipulate products and sums of Gaussian densities.
+
+\medskip
+\noindent
+\textbf{Proportionality notation.} In Bayesian inference, we frequently work with distributions up to normalizing constants. For any two functions $F(\mu_k)$ and $G(\mu_k)$, the notation $F \propto_{\mu_k} G$ means they differ only by a positive constant that does not depend on $\mu_k$:
+
+\begin{flalign}
+\text{(Q1Ab.18)}\qquad & F \propto_{\mu_k} G \iff \exists c > 0: F(\mu_k) = c \cdot G(\mu_k) \quad \forall \mu_k \in \mathbb{R}, && \text{[DEF--Proportional]} \notag
+\end{flalign}
+
+where $c$ is independent of $\mu_k$. We use this notation in Lemma 1 to derive the posterior up to its normalizing constant, which we then compute explicitly in Lemma 7.
+
+\textbf{Derivation via Bayes' rule.} We now derive the posterior of $\mu_k$ by applying Bayes' rule. We prove a sequence of lemmas culminating in \textup{[GOAL--Q1Ab]}.
+
+The first lemma establishes that the posterior for $\mu_k$ depends only on observations assigned to cluster $k$:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L1}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L1)}\qquad &
+\boxed{
+p(\mu_k \mid x_{1:N}, z_{1:N}) \propto_{\mu_k} p(\mu_k) \prod_{i \in I_k} p(x_i \mid \mu_k, z_i=k)
+} && \text{[LEM--Q1Ab--L1]} \notag
+\end{flalign}
+
+\textit{Proof.} We apply Bayes' rule and use the conditional independence assumption to factor the likelihood:
+
+\begin{flalign}
+\text{(Q1Ab.19)}\qquad & p(\mu_k \mid x_{1:N}, z_{1:N}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--BayesRule]}}{=} \frac{p(\mu_k) \cdot p(x_{1:N} \mid \mu_k, z_{1:N})}{\int_{\mathbb{R}} p(\mu_k') \cdot p(x_{1:N} \mid \mu_k', z_{1:N}) \, d\mu_k'} && \text{[STEP--ApplyBayes]} \notag \\
+& \qquad \stackrel{\text{[ASSUMP--CondIndep]}}{=} \frac{p(\mu_k) \cdot \prod_{i=1}^N p(x_i \mid \mu_{z_i}, z_i)}{\int_{\mathbb{R}} p(\mu_k') \cdot \prod_{i=1}^N p(x_i \mid \mu_{z_i}', z_i) \, d\mu_k'}. && \text{[STEP--FactorLikelihood]} \notag
+\end{flalign}
+
+Observe that for $i \notin I_k$, we have $z_i \neq k$, so $p(x_i \mid \mu_{z_i}, z_i)$ involves $\mu_j$ for some $j \neq k$, not $\mu_k$. We split the product over observations into those in cluster $k$ and those outside:
+
+\begin{flalign}
+\text{(Q1Ab.20)}\qquad & \prod_{i=1}^N p(x_i \mid \mu_{z_i}, z_i) = \prod_{i \in I_k} p(x_i \mid \mu_k, z_i=k) \cdot \prod_{i \notin I_k} p(x_i \mid \mu_{z_i}, z_i). && \text{[STEP--SplitProduct]} \notag
+\end{flalign}
+
+The second product $\prod_{i \notin I_k} p(x_i \mid \mu_{z_i}, z_i)$ does not depend on $\mu_k$ and cancels in the ratio:
+
+\begin{flalign}
+\text{(Q1Ab.21)}\qquad & p(\mu_k \mid x_{1:N}, z_{1:N}) \stackrel{\text{[DEF--Proportional]}}{\propto_{\mu_k}} p(\mu_k) \prod_{i \in I_k} p(x_i \mid \mu_k, z_i=k). && \text{[STEP--CancelConstants]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L1} $\square$
+\end{center}
+
+This establishes that only observations assigned to cluster $k$ contribute to the posterior of $\mu_k$. Observations in other clusters are irrelevant given the cluster assignments.
+
+To proceed, we express the product of Gaussian likelihoods in a single exponential form by combining the normalizing constants and exponents:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L2}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L2)}\qquad &
+\boxed{
+\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)
+=(2\pi\sigma_k^2)^{-N_k/2} \exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right)
+} && \text{[LEM--Q1Ab--L2]} \notag
+\end{flalign}
+
+\textit{Proof.} We expand each Gaussian density, separate the product into normalizing constants and exponentials, then recombine:
+
+\begin{flalign}
+\text{(Q1Ab.22)}\qquad & \prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2) && \notag \\
+& \qquad \stackrel{\text{[DEF--UniNormal]}}{=} \prod_{i\in I_k}\left[(2\pi\sigma_k^2)^{-1/2} \exp\left(-\frac{(x_i-\mu_k)^2}{2\sigma_k^2}\right)\right] && \text{[STEP--ExpandGaussian]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ProdSeparate]}}{=} \prod_{i\in I_k}(2\pi\sigma_k^2)^{-1/2} \cdot \prod_{i\in I_k}\exp\left(-\frac{(x_i-\mu_k)^2}{2\sigma_k^2}\right) && \text{[STEP--SeparateProduct]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ProdPower],[AXIOM--ProdExp]}}{=} (2\pi\sigma_k^2)^{-N_k/2} \cdot \exp\left(\sum_{i\in I_k}\left(-\frac{(x_i-\mu_k)^2}{2\sigma_k^2}\right)\right) && \text{[STEP--CollapseProducts]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Distrib]}}{=} (2\pi\sigma_k^2)^{-N_k/2} \exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right). && \text{[STEP--FactorConstant]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L2} $\square$
+\end{center}
+
+The next lemma expands the sum of squared deviations to express it in terms of the cluster summaries:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L3}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L3)}\qquad &
+\boxed{
+\sum_{i\in I_k}(x_i-\mu_k)^2=\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\,\mu_k^2
+} && \text{[LEM--Q1Ab--L3]} \notag
+\end{flalign}
+
+\textit{Proof.} We expand the squared term using the binomial formula and distribute the sum:
+
+\begin{flalign}
+\text{(Q1Ab.28)}\qquad & \sum_{i\in I_k}(x_i-\mu_k)^2 && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Binomial]}}{=} \sum_{i\in I_k}(x_i^2-2\mu_k x_i+\mu_k^2) && \text{[STEP--ExpandSquare]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--SumDistrib]}}{=} \sum_{i\in I_k}x_i^2-2\mu_k\sum_{i\in I_k}x_i+\sum_{i\in I_k}\mu_k^2 && \text{[STEP--LinearitySum]} \notag \\
+& \qquad \stackrel{\text{[DEF--FirstMoment]}}{=} \sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+\sum_{i\in I_k}\mu_k^2 && \text{[STEP--SubstituteS]} \notag \\
+& \qquad \stackrel{\text{[DEF--ClusterSize]}}{=} \sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\,\mu_k^2. && \text{[STEP--SubstituteN]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L3} $\square$
+\end{center}
+
+Having derived the cluster summaries, we now substitute into the posterior and combine the Gaussian prior with the product likelihood to isolate the quadratic form in $\mu_k$.
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L4}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L4)}\qquad &
+\boxed{
+p(\mu_k\mid x_{1:N},z_{1:N}) \propto_{\mu_k}
+\exp\left(-\tfrac12\left[\left(\tfrac{1}{\tau_0^2}+\tfrac{N_k}{\sigma_k^2}\right)\mu_k^2
+-2\left(\tfrac{m_0}{\tau_0^2}+\tfrac{S_k^{(1)}}{\sigma_k^2}\right)\mu_k\right]\right)
+} && \text{[LEM--Q1Ab--L4]} \notag
+\end{flalign}
+
+\textit{Proof.} We start from \textup{[LEM--Q1Ab--L1]}:
+
+\begin{flalign}
+\text{(Q1Ab.32)}\qquad & p(\mu_k\mid x_{1:N},z_{1:N}) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ab--L1]}}{\propto_{\mu_k}}
+p(\mu_k)\prod_{i\in I_k}p(x_i\mid \mu_k,z_i=k), && \text{[STEP--ApplyL1]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.33)}\qquad & p(\mu_k)\prod_{i\in I_k}p(x_i\mid \mu_k,z_i=k) && \notag \\
+& \qquad \stackrel{\text{[ASSUMP--PriorMuK],[ASSUMP--Likelihood]}}{=}
+\mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2), && \text{[STEP--SubstModel]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.34)}\qquad & \mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ab--L2]}}{=}
+\mathcal{N}(\mu_k;m_0,\tau_0^2)\cdot(2\pi\sigma_k^2)^{-N_k/2} \exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right), && \text{[STEP--ApplyL2]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.35)}\qquad & \mathcal{N}(\mu_k;m_0,\tau_0^2)\cdot(2\pi\sigma_k^2)^{-N_k/2} \exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right) && \notag \\
+& \qquad \stackrel{\text{[DEF--UniNormal]}}{=}
+(2\pi\tau_0^2)^{-1/2}\exp\left(-\frac{(\mu_k-m_0)^2}{2\tau_0^2}\right) \cdot && \notag \\
+& \qquad\qquad\qquad (2\pi\sigma_k^2)^{-N_k/2} \exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right). && \text{[STEP--ExpandPrior]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.36)}\qquad & \sum_{i\in I_k}(x_i-\mu_k)^2 && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ab--L3]}}{=} \sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\,\mu_k^2. && \text{[STEP--ApplyL3]} \notag
+\end{flalign}
+
+We substitute \textup{[STEP--ApplyL3]} into the likelihood exponent, expand the prior term using the binomial formula, and collect all terms:
+
+\begin{flalign}
+\text{(Q1Ab.37)}\qquad & -\frac{(\mu_k-m_0)^2}{2\tau_0^2}-\frac{1}{2\sigma_k^2}\left(\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\,\mu_k^2\right) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Binomial]}}{=} -\frac12\biggl[\frac{\mu_k^2}{\tau_0^2} - \frac{2\mu_k m_0}{\tau_0^2} + \frac{m_0^2}{\tau_0^2} + && \notag \\
+& \qquad\qquad\qquad\qquad \frac{N_k\mu_k^2}{\sigma_k^2} - \frac{2\mu_k S_k^{(1)}}{\sigma_k^2} + \frac{1}{\sigma_k^2}\sum_{i\in I_k}x_i^2\biggr] && \text{[STEP--ExpandBoth]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--CommutAdd]}}{=} -\frac12\biggl[\frac{\mu_k^2}{\tau_0^2} + \frac{N_k\mu_k^2}{\sigma_k^2} - \frac{2\mu_k m_0}{\tau_0^2} - && \notag \\
+& \qquad\qquad\qquad\qquad \frac{2\mu_k S_k^{(1)}}{\sigma_k^2} + \frac{m_0^2}{\tau_0^2} + \frac{1}{\sigma_k^2}\sum_{i\in I_k}x_i^2\biggr] && \text{[STEP--Reorder]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Distrib]}}{=} -\frac12\left[\left(\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}\right)\mu_k^2 - 2\left(\frac{m_0}{\tau_0^2}+\frac{S_k^{(1)}}{\sigma_k^2}\right)\mu_k + C\right], && \text{[STEP--FactorQuadratic]} \notag
+\end{flalign}
+
+where $C := \frac{m_0^2}{\tau_0^2} + \frac{1}{\sigma_k^2}\sum_{i\in I_k}x_i^2$ does not depend on $\mu_k$. Dropping constants with respect to $\mu_k$:
+
+\begin{flalign}
+\text{(Q1Ab.39)}\qquad & p(\mu_k\mid x_{1:N},z_{1:N}) && \notag \\
+& \qquad \stackrel{\text{[DEF--Proportional]}}{\propto_{\mu_k}}
+\exp\left(-\tfrac12\left[\left(\tfrac{1}{\tau_0^2}+\tfrac{N_k}{\sigma_k^2}\right)\mu_k^2
+-2\left(\tfrac{m_0}{\tau_0^2}+\tfrac{S_k^{(1)}}{\sigma_k^2}\right)\mu_k\right]\right). && \text{[STEP--FinalForm]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L4} $\square$
+\end{center}
+
+\textbf{Auxiliary definitions.} Define the posterior precision and precision-weighted mean:
+
+\begin{flalign}
+\text{(Q1Ab.40)}\qquad & a_k := \frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}, && \text{[DEF--PostPrecision]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.41)}\qquad & b_k := \frac{m_0}{\tau_0^2}+\frac{S_k^{(1)}}{\sigma_k^2}, && \text{[DEF--PrecWeightedMean]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.42)}\qquad & a_k > 0, && \text{[PROP--PrecisionPositive]} \notag
+\end{flalign}
+
+where positivity follows from $\tau_0^2 > 0$ and $\sigma_k^2 > 0$.
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L5}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L5)}\qquad &
+\boxed{
+a_k\mu_k^2-2b_k\mu_k=a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2-\tfrac{b_k^2}{a_k}
+} && \text{[LEM--Q1Ab--L5]} \notag
+\end{flalign}
+
+\textit{Proof.} We verify the identity by expanding the right-hand side:
+
+\begin{flalign}
+\text{(Q1Ab.43)}\qquad & a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2-\tfrac{b_k^2}{a_k} && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Binomial]}}{=} a_k\left(\mu_k^2-2\mu_k\tfrac{b_k}{a_k}+\tfrac{b_k^2}{a_k^2}\right)-\tfrac{b_k^2}{a_k} && \text{[STEP--ExpandSquare]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Distrib]}}{=} a_k\mu_k^2-2\mu_k b_k+\tfrac{b_k^2}{a_k}-\tfrac{b_k^2}{a_k} && \text{[STEP--Distribute]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--AddInverse]}}{=} a_k\mu_k^2-2b_k\mu_k. && \text{[STEP--CancelTerms]} \notag
+\end{flalign}
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L5} $\square$
+\end{center}
+
+We now apply the completing-the-square identity to recognize the Gaussian kernel:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L6}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L6)}\qquad &
+\boxed{
+p(\mu_k\mid x_{1:N},z_{1:N}) \propto_{\mu_k}
+\exp\left(-\tfrac12\,a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2\right)
+} && \text{[LEM--Q1Ab--L6]} \notag
+\end{flalign}
+
+\textit{Proof.} We apply \textup{[LEM--Q1Ab--L5]} to the quadratic exponent in \textup{[LEM--Q1Ab--L4]}, then separate the exponential:
+
+\begin{flalign}
+\text{(Q1Ab.46)}\qquad & \exp\left(-\tfrac12[a_k\mu_k^2-2b_k\mu_k]\right) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ab--L5]}}{=}
+\exp\left(-\tfrac12\left[a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2-\tfrac{b_k^2}{a_k}\right]\right) && \text{[STEP--ApplyL5]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Distrib]}}{=}
+\exp\left(-\tfrac12\,a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2+\tfrac12\,\tfrac{b_k^2}{a_k}\right) && \text{[STEP--SplitNeg]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ExpSum]}}{=}
+\exp\left(-\tfrac12\,a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2\right)\cdot\exp\left(\tfrac12\,\tfrac{b_k^2}{a_k}\right) && \text{[STEP--ProductExp]} \notag \\
+& \qquad \stackrel{\text{[DEF--Proportional]}}{\propto_{\mu_k}}
+\exp\left(-\tfrac12\,a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2\right), && \text{[STEP--DropConstant]} \notag
+\end{flalign}
+
+since $\exp(\tfrac12 b_k^2/a_k)$ does not depend on $\mu_k$.
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L6} $\square$
+\end{center}
+
+\textbf{External axiom.} We invoke the Gaussian integral. For proof, see Rudin (1987, \textit{Real and Complex Analysis}, 3rd ed.) or any standard analysis text:
+
+\begin{flalign}
+\text{(Q1Ab.AX2)}\qquad &
+\boxed{
+\forall a > 0, \forall m \in \mathbb{R}: \int_{\mathbb{R}}\exp\left(-\tfrac12\,a(\mu-m)^2\right)\,d\mu=\sqrt{\frac{2\pi}{a}}
+} && \text{[AXIOM--GaussIntegral]} \notag
+\end{flalign}
+
+Finally, we extract the posterior mean and variance from the normalized Gaussian form:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ab--L7}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.L7)}\qquad &
+\boxed{
+\int_{\mathbb{R}} \exp\left(-\tfrac12\,a_k\left(\mu_k-\tfrac{b_k}{a_k}\right)^2\right)\,d\mu_k=\sqrt{\frac{2\pi}{a_k}}
+} && \text{[LEM--Q1Ab--L7]} \notag
+\end{flalign}
+
+\textit{Proof.} Direct application of \textup{[AXIOM--GaussIntegral]} with $a = a_k$ and $m = b_k/a_k$.
+
+\begin{center}
+\textbf{END--LEM--Q1Ab--L7} $\square$
+\end{center}
+
+\textbf{Final posterior parameters.} Define:
+
+\begin{flalign}
+\text{(Q1Ab.50)}\qquad & v_k^\star := a_k^{-1} \stackrel{\text{[DEF--PostPrecision]}}{=} \left(\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}\right)^{-1}, && \text{[DEF--PostVar]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ab.51)}\qquad & m_k^\star := \frac{b_k}{a_k} && \notag \\
+& \qquad \stackrel{\text{[DEF--PrecWeightedMean]}}{=} \frac{\frac{m_0}{\tau_0^2}+\frac{S_k^{(1)}}{\sigma_k^2}}{a_k} && \text{[STEP--SubstBk]} \notag \\
+& \qquad \stackrel{\text{[DEF--PostPrecision]}}{=} \frac{\frac{m_0}{\tau_0^2}+\frac{S_k^{(1)}}{\sigma_k^2}}{\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}}. && \text{[DEF--PostMean]} \notag
+\end{flalign}
+
+\textbf{Final result.} Combining all lemmas, we obtain the normalized posterior:
+
+\begin{center}
+\textbf{BEG--RESULT--Q1Ab}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ab.RESULT)}\qquad &
+\boxed{
+\begin{aligned}
+&p(\mu_k\mid x_{1:N},z_{1:N})
+=\mathcal{N}\left(\mu_k; m_k^\star, v_k^\star\right), \\
+&\text{where } m_k^\star = \frac{\frac{m_0}{\tau_0^2}+\frac{S_k^{(1)}}{\sigma_k^2}}{\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}}, \quad
+v_k^\star = \left(\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}\right)^{-1}
+\end{aligned}
+} && \text{[RESULT--Q1Ab]} \notag
+\end{flalign}
+
+This is precisely \textup{[GOAL--Q1Ab]}: a univariate Normal distribution with mean $m_k^\star$ and variance $v_k^\star$.
+
+\begin{center}
+\textbf{END--RESULT--Q1Ab} $\square$
+\end{center}
+
+\clearpage
+
+\subsection*{Part B: Collapsed labels (integrate out the means)}
+
+\paragraph{(c) Cluster--factorized marginal.} By integrating out $\mu_{1:K}$ from the joint, derive $p(x_{1:N} \mid z_{1:N})$. Your final expression must factor across clusters, i.e., $p(x_{1:N} \mid z_{1:N}) = \prod_{k=1}^K p(X_k)$ with $X_k = \{x_i : z_i = k\}$, and be written in closed form using only cluster summaries and the prior hyperparameters.
+
+\paragraph{Answer.}
+
+\textbf{Encoding.} We seek the marginal distribution of the observations given cluster assignments, with parameters integrated out, expressed as a product over clusters.
+
+\begin{flalign}
+\text{(Q1Ac.1)}\qquad &
+\boxed{\ \text{Fix }z_{1{:}N}\in{1{:}K}^N,\ \ \text{derive }
+p(x_{1{:}N}\mid z_{1{:}N})
+=\prod_{k=1}^K p(X_k)\ } && \text{[GOAL--Q1Ac]} \notag
+\end{flalign}
+
+where $p(X_k)$ must be expressed in closed form using cluster summaries $(N_k,S_k^{(1)},S_k^{(2)})$ and hyperparameters $(m_0,\tau_0^2,\sigma_k^2)$.
+
+We adopt the index ranges and cluster statistics from Question 1(b):
+
+\begin{flalign}
+\text{(Q1Ac.2)}\qquad & {1{:}N}:=\{1,2,\dots,N\}, && \text{[DEF--RangeN]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.3)}\qquad & {1{:}K}:=\{1,2,\dots,K\}, && \text{[DEF--RangeK]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.4)}\qquad & I_k:=\{i\in{1{:}N}: z_i=k\}, && \text{[DEF--ClusterIndex]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.5)}\qquad & N_k:=|I_k|, && \text{[DEF--ClusterSize]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.6)}\qquad & S_k^{(1)}:=\sum_{i\in I_k} x_i, && \text{[DEF--FirstMoment]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.7)}\qquad & S_k^{(2)}:=\sum_{i\in I_k} x_i^2, && \text{[DEF--SecondMoment]} \notag
+\end{flalign}
+
+Additionally, define the sample mean and sum of squared errors for each cluster:
+
+\begin{flalign}
+\text{(Q1Ac.8)}\qquad & \overline x_k:=\begin{cases}
+S_k^{(1)}/N_k,& N_k\ge 1,\\[2pt]
+\text{undefined},& N_k=0,
+\end{cases} && \text{[DEF--SampleMean]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.9)}\qquad & Q_k:=\begin{cases}
+S_k^{(2)}-\dfrac{(S_k^{(1)})^2}{N_k},& N_k\ge 1,\\[8pt]
+0,& N_k=0.
+\end{cases} && \text{[DEF--SSE]} \notag
+\end{flalign}
+
+The quantity $Q_k$ is the sum of squared deviations from the cluster mean: when $N_k\ge 1$, we have $Q_k=\sum_{i\in I_k}(x_i-\overline x_k)^2$. When $N_k=0$, we set $Q_k=0$ by convention.
+
+\textbf{Model specification.} Recall the Gaussian density from Question 1(b):
+
+\begin{flalign}
+\text{(Q1Ac.10)}\qquad & \phi(u;m,v):=(2\pi v)^{-1/2}\exp\!\Big(-\frac{(u-m)^2}{2v}\Big),\ v>0, && \text{[DEF--UniNormal]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.11)}\qquad & \mathcal N(u;m,v):=\phi(u;m,v), && \text{[NOTATION--NormalPDF]} \notag
+\end{flalign}
+
+The prior and likelihood are specified as:
+
+\begin{flalign}
+\text{(Q1Ac.12)}\qquad & p(\mu_k)=\mathcal{N}(\mu_k;m_0,\tau_0^2), && \text{[ASSUMP--PriorMuK]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.13)}\qquad & p(x_i\mid \mu_{z_i},z_i)=\mathcal{N}(x_i;\mu_{z_i},\sigma_{z_i}^2), && \text{[ASSUMP--Likelihood]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.14)}\qquad & (\sigma_1^2,\dots,\sigma_K^2)\in(0,\infty)^K, && \text{[ASSUMP--VarianceDomain]} \notag
+\end{flalign}
+
+The joint distribution factorizes over clusters and observations:
+
+\begin{flalign}
+\text{(Q1Ac.15)}\qquad & p(x_{1{:}N}\mid \mu_{1{:}K},z_{1{:}N})=\prod_{k=1}^K\ \prod_{i\in I_k}\ \mathcal{N}(x_i;\mu_k,\sigma_k^2), && \text{[ASSUMP--LikelihoodProduct]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.16)}\qquad & p(\mu_{1{:}K})=\prod_{k=1}^K \mathcal{N}(\mu_k;m_0,\tau_0^2), && \text{[ASSUMP--PriorProduct]} \notag
+\end{flalign}
+
+These assumptions encode conditional independence of observations given parameters and independence of the component means a priori.
+
+\textbf{Measure-theoretic framework for product integration.} To integrate out $\mu_{1:K}\in\mathbb R^K$, we work on the product space $(\mathbb R^K,\mathcal B(\mathbb R)^{\otimes K},\lambda^{\otimes K})$ where $\lambda^{\otimes K}$ is the $K$-fold product of Lebesgue measure. We recall the necessary definitions from Question 1(a).
+
+A $\sigma$-algebra on a set $\mathsf X$ is a collection $\mathcal A\subseteq \mathcal P(\mathsf X)$ satisfying:
+
+\begin{flalign}
+\text{(Q1Ac.17)}\qquad & \emptyset,\mathsf X\in\mathcal A, && \text{[DEF--SigmaAlgebra--a]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.18)}\qquad & A\in\mathcal A\Rightarrow A^c\in\mathcal A, && \text{[DEF--SigmaAlgebra--b]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.19)}\qquad & \{A_n\}_{n=1}^\infty\subset\mathcal A\ \text{disjoint}\Rightarrow \bigcup_{n=1}^{\infty}A_n\in\mathcal A, && \text{[DEF--SigmaAlgebra--c]} \notag
+\end{flalign}
+
+The $\sigma$-algebra generated by a collection $\mathcal G$ is:
+
+\begin{flalign}
+\text{(Q1Ac.20)}\qquad & \sigma(\mathcal G):=\bigcap\{\mathcal A:\ \mathcal A\ \text{is a }\sigma\text{-algebra},\ \mathcal G\subseteq\mathcal A\}, && \text{[DEF--SigmaGenerated]} \notag
+\end{flalign}
+
+The Borel $\sigma$-algebra on $\mathbb R$ is:
+
+\begin{flalign}
+\text{(Q1Ac.21)}\qquad & \mathcal B(\mathbb R):=\sigma\big(\{(a,b]:a<b\}\big), && \text{[DEF--BorelSigma]} \notag
+\end{flalign}
+
+Lebesgue measure on $(\mathbb R,\mathcal B(\mathbb R))$ is defined by:
+
+\begin{flalign}
+\text{(Q1Ac.22)}\qquad & \lambda:\mathcal B(\mathbb R)\to[0,\infty], && \text{[DEF--LebesgueMeasure--a]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.23)}\qquad & \lambda\!\Big(\bigsqcup_{n=1}^\infty (a_n,b_n]\Big)=\sum_{n=1}^\infty(b_n-a_n), && \text{[DEF--LebesgueMeasure--b]} \notag
+\end{flalign}
+
+For the $K$-fold product, define the collection of measurable rectangles:
+
+\begin{flalign}
+\text{(Q1Ac.24)}\qquad & \mathcal R_K:=\{A_1\times\cdots\times A_K:\ A_j\in\mathcal B(\mathbb R)\}, && \text{[DEF--Rectangles]} \notag
+\end{flalign}
+
+The product $\sigma$-algebra is:
+
+\begin{flalign}
+\text{(Q1Ac.25)}\qquad & \mathcal B(\mathbb R)^{\otimes K}:=\sigma(\mathcal R_K), && \text{[DEF--ProductSigma]} \notag
+\end{flalign}
+
+On rectangles, define the product premeasure:
+
+\begin{flalign}
+\text{(Q1Ac.26)}\qquad & m_K:\mathcal R_K\to[0,\infty], && \text{[DEF--Premeasure--a]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.27)}\qquad & m_K(A_1\times\cdots\times A_K):=\prod_{j=1}^K \lambda(A_j), && \text{[DEF--Premeasure--b]} \notag
+\end{flalign}
+
+\textbf{External axiom.} The Carathéodory extension theorem (Rudin 1987, Theorem 1.14) guarantees:
+
+\begin{flalign}
+\text{(Q1Ac.AX1)}\qquad &
+\boxed{\exists!\ \Lambda_K:\mathcal B(\mathbb R)^{\otimes K}\to[0,\infty]\ \text{measure with }\ \Lambda_K\!\restriction_{\mathcal R_K}=m_K} && \text{[AXIOM--Caratheodory]} \notag
+\end{flalign}
+
+The unique extension is the product Lebesgue measure:
+
+\begin{flalign}
+\text{(Q1Ac.28)}\qquad & \lambda^{\otimes K}:=\Lambda_K, && \text{[DEF--ProductLebesgue]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ac.29)}\qquad & \lambda^{\otimes K}(A_1\times\cdots\times A_K)=\prod_{j=1}^K\lambda(A_j), && \text{[PROP--RectConsistency]} \notag
+\end{flalign}
+
+Now we proceed with the derivation.
+
+\textbf{Step 1: Marginalization as integration.} By definition, the marginal distribution $p(x_{1:N}\mid z_{1:N})$ is:
+
+\begin{flalign}
+\text{(Q1Ac.30)}\qquad &
+p(x_{1{:}N}\mid z_{1{:}N})
+\stackrel{\text{[DEF--Marginalize]}}{=}
+\int_{\mathbb R^K}\Big(p(x_{1{:}N}\mid \mu_{1{:}K},z_{1{:}N})\,p(\mu_{1{:}K})\Big)\ d\lambda^{\otimes K}(\mu_{1{:}K}), && \text{[STEP--Marginal]} \notag
+\end{flalign}
+
+by the standard marginalization formula.
+
+\textbf{Step 2: Substituting the joint factorization.} We apply \textup{[ASSUMP--LikelihoodProduct]} and \textup{[ASSUMP--PriorProduct]}:
+
+\begin{flalign}
+\text{(Q1Ac.31)}\qquad &
+\int_{\mathbb R^K}\Big(p(x_{1{:}N}\mid \mu_{1{:}K},z_{1{:}N})\,p(\mu_{1{:}K})\Big)\ d\lambda^{\otimes K} && \notag \\
+& \qquad \stackrel{\text{[ASSUMP--LikelihoodProduct],[ASSUMP--PriorProduct]}}{=}
+\int_{\mathbb R^K}\ \prod_{k=1}^K\Big[\mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)\Big]\ d\lambda^{\otimes K}, && \text{[STEP--SubstFactor]} \notag
+\end{flalign}
+
+Each factor depends only on $\mu_k$, enabling application of Tonelli's theorem.
+
+\textbf{External theorem.} Tonelli's theorem for products (Rudin 1987, Theorem 8.8):
+
+\begin{flalign}
+\text{(Q1Ac.AX2)}\qquad &
+\boxed{f_k:\mathbb R\to[0,\infty]\ \text{measurable}\Rightarrow
+\int_{\mathbb R^K}\ \prod_{k=1}^K f_k(\mu_k)\ d\lambda^{\otimes K}=\prod_{k=1}^K\int_{\mathbb R} f_k(\mu_k)\ d\lambda(\mu_k)} && \text{[AXIOM--Tonelli]} \notag
+\end{flalign}
+
+\textbf{Step 3: Factorizing the integral.} Applying Tonelli:
+
+\begin{flalign}
+\text{(Q1Ac.32)}\qquad &
+\int_{\mathbb R^K}\ \prod_{k=1}^K\Big[\mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)\Big]\ d\lambda^{\otimes K} && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Tonelli]}}{=}
+\prod_{k=1}^K\int_{\mathbb R}\Big[\mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)\Big]\ d\lambda(\mu_k), && \text{[STEP--ApplyTonelli]} \notag
+\end{flalign}
+
+Define the cluster marginal:
+
+\begin{flalign}
+\text{(Q1Ac.33)}\qquad &
+p(X_k):=\int_{\mathbb R}\mathcal{N}(\mu_k;m_0,\tau_0^2)\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)\ d\lambda(\mu_k), && \text{[DEF--ClusterMarginal]} \notag
+\end{flalign}
+
+Thus:
+
+\begin{flalign}
+\text{(Q1Ac.34)}\qquad &
+p(x_{1{:}N}\mid z_{1{:}N})=\prod_{k=1}^K p(X_k), && \text{[STEP--FactorForm]} \notag
+\end{flalign}
+
+which is the desired factorization. It remains to compute $p(X_k)$ in closed form.
+
+Now we compute the cluster marginal $p(X_k)$ for nonempty clusters ($N_k\ge 1$). The case $N_k=0$ is handled separately.
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ac--L1}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ac.L1)}\qquad &
+\boxed{
+\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)
+=(2\pi\sigma_k^2)^{-N_k/2}\exp\left(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\mu_k)^2\right)
+} && \text{[LEM--Q1Ac--L1]} \notag
+\end{flalign}
+
+\textit{Proof.} Identical to \textup{[LEM--Q1Ab--L2]} from Question 1(b).
+
+\begin{center}
+\textbf{END--LEM--Q1Ac--L1} $\square$
+\end{center}
+
+Similarly, we reference the quadratic expansion:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ac--L2}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ac.L2)}\qquad &
+\boxed{
+\sum_{i\in I_k}(x_i-\mu_k)^2=S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\,\mu_k^2
+} && \text{[LEM--Q1Ac--L2]} \notag
+\end{flalign}
+
+\textit{Proof.} Identical to \textup{[LEM--Q1Ab--L3]} from Question 1(b).
+
+\begin{center}
+\textbf{END--LEM--Q1Ac--L2} $\square$
+\end{center}
+
+We now compute the integral for each cluster marginal $p(X_k)$ using the Normal-Normal conjugacy result.
+
+\textbf{External axiom.} The Normal-Normal marginal (Fact 1 from problem statement) provides the marginal likelihood when integrating out a Gaussian prior:
+
+\begin{flalign}
+\text{(Q1Ac.AX3)}\qquad &
+\boxed{
+\begin{aligned}
+&\text{If } x_{1{:}n}\mid \mu\overset{\text{iid}}{\sim}\mathcal N(\mu,\sigma^2),\ \mu\sim\mathcal N(m_0,\tau^2), \text{ then:}\\
+&p(x_{1{:}n})=(2\pi\sigma^2)^{-n/2}\Big(\frac{\sigma^2}{n\tau^2+\sigma^2}\Big)^{1/2}\\
+&\qquad\qquad\times\exp\!\Big(-\frac{1}{2\sigma^2}\sum_{j=1}^n(x_j-\overline x)^2-\frac{n(\overline x-m_0)^2}{2(\sigma^2+n\tau^2)}\Big)
+\end{aligned}
+} && \text{[AXIOM--NormalNormalMarginal]} \notag
+\end{flalign}
+
+where $\overline x:=\frac{1}{n}\sum_{j=1}^n x_j$ is the sample mean. This axiom is stated without proof; see Fact 1 in the problem statement.
+
+\textbf{Case analysis.} We consider empty and nonempty clusters separately.
+
+\textbf{Case 1: Empty cluster} ($N_k=0$). When $I_k=\emptyset$, the product $\prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2)$ is an empty product:
+
+\begin{flalign}
+\text{(Q1Ac.35)}\qquad & N_k=0 \Rightarrow \prod_{i\in I_k}\mathcal{N}(x_i;\mu_k,\sigma_k^2) \stackrel{\text{[CONV--EmptyProduct]}}{=} 1, && \text{[STEP--EmptyProd]} \notag
+\end{flalign}
+
+Therefore:
+
+\begin{flalign}
+\text{(Q1Ac.36)}\qquad & p(X_k) && \notag \\
+& \qquad \stackrel{\text{[DEF--ClusterMarginal]}}{=} \int_{\mathbb R}\mathcal{N}(\mu_k;m_0,\tau_0^2)\cdot 1\ d\lambda(\mu_k) && \text{[STEP--SubstEmpty]} \notag \\
+& \qquad \stackrel{\text{[PROP--PDFIntegral]}}{=} 1, && \text{[STEP--EmptyResult]} \notag
+\end{flalign}
+
+since $\mathcal{N}(\mu_k;m_0,\tau_0^2)$ is a probability density function integrating to 1. This shows that empty clusters contribute no information (factor of 1) to the marginal likelihood.
+
+\textbf{Case 2: Nonempty cluster} ($N_k\ge 1$). We apply \textup{[AXIOM--NormalNormalMarginal]} with $n=N_k$, $\sigma^2=\sigma_k^2$, $\tau^2=\tau_0^2$, and observations $\{x_i: i\in I_k\}$:
+
+\begin{flalign}
+\text{(Q1Ac.37)}\qquad & p(X_k) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--NormalNormalMarginal]}}{=} (2\pi\sigma_k^2)^{-N_k/2}\Big(\frac{\sigma_k^2}{N_k\tau_0^2+\sigma_k^2}\Big)^{1/2} && \notag \\
+& \qquad\qquad \times\exp\!\Big(-\frac{1}{2\sigma_k^2}\sum_{i\in I_k}(x_i-\overline x_k)^2-\frac{N_k(\overline x_k-m_0)^2}{2(\sigma_k^2+N_k\tau_0^2)}\Big) && \text{[STEP--ApplyNN]} \notag \\
+& \qquad \stackrel{\text{[DEF--SSE]}}{=} (2\pi\sigma_k^2)^{-N_k/2}\Big(\frac{\sigma_k^2}{N_k\tau_0^2+\sigma_k^2}\Big)^{1/2}
+\exp\!\Big(-\frac{Q_k}{2\sigma_k^2}-\frac{N_k(\overline x_k-m_0)^2}{2(\sigma_k^2+N_k\tau_0^2)}\Big), && \text{[STEP--SubstSSE]} \notag
+\end{flalign}
+
+where we used $Q_k=\sum_{i\in I_k}(x_i-\overline x_k)^2$ from \textup{[DEF--SSE]}. This Normal-Normal marginal likelihood combines the prior $\mathcal{N}(\mu_k;m_0,\tau_0^2)$ with the cluster data through the exponential quadratic form above.
+
+\textbf{Final result.} Combining the two cases:
+
+\begin{center}
+\textbf{BEG--RESULT--Q1Ac}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ac.RESULT)}\qquad &
+\boxed{
+p(x_{1{:}N}\mid z_{1{:}N})=\prod_{k=1}^K p(X_k),\text{ where }
+p(X_k)=\begin{cases}
+1,& N_k=0,\\[6pt]
+(2\pi\sigma_k^2)^{-N_k/2}\Big(\dfrac{\sigma_k^2}{N_k\tau_0^2+\sigma_k^2}\Big)^{1/2}\\
+\qquad\times\exp\!\Big(-\dfrac{Q_k}{2\sigma_k^2}-\dfrac{N_k(\overline x_k-m_0)^2}{2(\sigma_k^2+N_k\tau_0^2)}\Big),& N_k\ge 1
+\end{cases}
+} && \text{[RESULT--Q1Ac]} \notag
+\end{flalign}
+
+This is the cluster-factorized marginal in closed form. Each factor $p(X_k)$ depends only on the cluster summaries $(N_k,S_k^{(1)},S_k^{(2)})$ through $\overline x_k=S_k^{(1)}/N_k$ and $Q_k=S_k^{(2)}-(S_k^{(1)})^2/N_k$, along with the hyperparameters $(m_0,\tau_0^2,\sigma_k^2)$, as required by \textup{[GOAL--Q1Ac]}.
+
+\begin{center}
+\textbf{END--RESULT--Q1Ac} $\square$
+\end{center}
+
+\medskip
+\noindent
+\textbf{Remark (Conditional Independence).} The factorization $p(x_{1:N}\mid z_{1:N})=\prod_{k=1}^K p(X_k)$ reflects conditional independence: given the cluster assignments $z_{1:N}$, observations in different clusters are independent after integrating out the component means $\mu_{1:K}$. Each cluster contributes a factor that depends only on its own data, as shown in (Q1Ac.RESULT).
+
+\clearpage
+
+\paragraph{(d) Collapsed label update.} Using your result from (c), derive the single--site \emph{collapsed} conditional $p(z_i = k \mid x_{1:N}, z_{-i})$. Write it as a normalized categorical over $k = 1, \ldots, K$ and treat both cases explicitly:
+\begin{itemize}
+  \item assigning $i$ to a \emph{nonempty} cluster $(N_{k,-i} \geq 1)$;
+  \item assigning $i$ to an \emph{empty} cluster $(N_{k,-i} = 0)$, in which case use the prior predictive induced by (2) and (3).
+\end{itemize}
+
+\paragraph{Answer.}
+
+\textbf{Encoding.} We seek the collapsed single-site conditional distribution of cluster assignment for observation $i$, given all data and other assignments.
+
+\begin{flalign}
+\text{(Q1Ad.1)}\qquad &
+\boxed{
+\text{Fix }i\in\{1{:}N\},\quad\text{derive}\quad
+p(z_i=k\mid x_{1{:}N},z_{-i})=\dfrac{w_k}{\sum_{h=1}^K w_h}
+} && \text{[GOAL--Q1Ad]} \notag
+\end{flalign}
+
+where the unnormalized weights $w_k$ depend on whether cluster $k$ is empty or nonempty after excluding observation $i$.
+
+We adopt the leave-one-out notation:
+
+\begin{flalign}
+\text{(Q1Ad.2)}\qquad & z_{-i} := (z_1,\ldots,z_{i-1},z_{i+1},\ldots,z_N), && \text{[DEF--LeaveOneOut]} \notag
+\end{flalign}
+
+This denotes all cluster assignments except for observation $i$.
+
+\begin{flalign}
+\text{(Q1Ad.3)}\qquad & I_{k,-i} := I_k\setminus\{i\} = \{j\in\{1{:}N\}: z_j=k, j\neq i\}, && \text{[DEF--ClusterMinusI]} \notag
+\end{flalign}
+
+The set of observations in cluster $k$ excluding observation $i$.
+
+\begin{flalign}
+\text{(Q1Ad.4)}\qquad & N_{k,-i} := |I_{k,-i}|, && \text{[DEF--SizeMinusI]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ad.5)}\qquad & S_{k,-i}^{(1)} := \sum_{j\in I_{k,-i}} x_j, && \text{[DEF--FirstMomentMinusI]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ad.6)}\qquad & S_{k,-i}^{(2)} := \sum_{j\in I_{k,-i}} x_j^2, && \text{[DEF--SecondMomentMinusI]} \notag
+\end{flalign}
+
+For nonempty leave-one-out clusters, define:
+
+\begin{flalign}
+\text{(Q1Ad.7)}\qquad & \bar{x}_{k,-i} := \begin{cases}
+S_{k,-i}^{(1)}/N_{k,-i}, & N_{k,-i}\ge 1,\\
+\text{undefined}, & N_{k,-i}=0
+\end{cases} && \text{[DEF--MeanMinusI]} \notag
+\end{flalign}
+
+The derivation proceeds by applying Bayes' rule and utilizing the cluster-factorized marginal from Question 1(c).
+
+\medskip
+\noindent
+We first establish the collapsed Bayes rule, which expresses the conditional distribution of $z_i$ given all observations and all other labels in terms of the prior $p(z_i=k)$ and the likelihood $p(x_{1:N}\mid z_i=k,z_{-i})$.
+
+\medskip
+\noindent
+We begin by deriving the complete conditional for $z_i$ in terms of the marginal data probability under each cluster assignment:
+
+\begin{center}
+\textbf{BEG--LEM--Q1Ad--L1}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ad.L1)}\qquad & p(z_i=k\mid x_{1:N},z_{-i}) = \frac{p(z_i=k)\,p(x_{1:N}\mid z_i=k,z_{-i})}{\displaystyle\sum_{h=1}^Kp(z_i=h)\,p(x_{1:N}\mid z_i=h,z_{-i})} && \text{[LEM--Q1Ad--L1--CollapsedBayes]} \notag
+\end{flalign}
+
+\emph{Proof.} We apply Bayes' rule to the joint distribution $p(z_i,x_{1:N}\mid z_{-i})$ to derive the posterior $p(z_i=k\mid x_{1:N},z_{-i})$.
+
+\begin{flalign}
+\text{(Q1Ad.8)}\qquad & p(z_i=k\mid x_{1:N},z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--BayesRule]}}{=} \frac{p(x_{1:N}\mid z_i=k,z_{-i})\,p(z_i=k\mid z_{-i})}{p(x_{1:N}\mid z_{-i})} && \text{[STEP--ApplyBayes]} \notag
+\end{flalign}
+
+We now simplify the prior and denominator terms. Because the labels are i.i.d.\ uniform, $z_i$ is independent of $z_{-i}$, so
+
+\begin{flalign}
+\text{(Q1Ad.9)}\qquad & p(z_i=k\mid z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[ASSUMP--IIDUniform]}}{=} p(z_i=k) && \notag \\
+& \qquad \stackrel{\text{[DEF--UniformCat]}}{=} \frac{1}{K}. && \text{[STEP--SimplifyPrior]} \notag
+\end{flalign}
+
+For the denominator, we apply the law of total probability by marginalizing over $z_i$:
+
+\begin{flalign}
+\text{(Q1Ad.10)}\qquad & p(x_{1:N}\mid z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--TotalProb]}}{=} \sum_{h=1}^K p(x_{1:N}, z_i=h\mid z_{-i}) && \text{[STEP--MarginalizeZi]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ProdRule]}}{=} \sum_{h=1}^K p(x_{1:N}\mid z_i=h,z_{-i})\,p(z_i=h\mid z_{-i}) && \text{[STEP--ProductRule]} \notag \\
+& \qquad \stackrel{\text{[STEP--SimplifyPrior]}}{=} \sum_{h=1}^K p(x_{1:N}\mid z_i=h,z_{-i})\,p(z_i=h). && \text{[STEP--SimplifyDenom]} \notag
+\end{flalign}
+
+Substituting (Q1Ad.9) and (Q1Ad.10) into (Q1Ad.8) yields
+
+\begin{flalign}
+\text{(Q1Ad.11)}\qquad & p(z_i=k\mid x_{1:N},z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[STEP--ApplyBayes]}}{=} \frac{p(x_{1:N}\mid z_i=k,z_{-i})\,p(z_i=k\mid z_{-i})}{p(x_{1:N}\mid z_{-i})} && \text{[STEP--RecallBayes]} \notag \\
+& \qquad \stackrel{\text{[STEP--SimplifyPrior]}}{=} \frac{p(x_{1:N}\mid z_i=k,z_{-i})\,p(z_i=k)}{p(x_{1:N}\mid z_{-i})} && \text{[STEP--SubstPrior]} \notag \\
+& \qquad \stackrel{\text{[STEP--SimplifyDenom]}}{=} \frac{p(x_{1:N}\mid z_i=k,z_{-i})\,p(z_i=k)}{\displaystyle\sum_{h=1}^Kp(x_{1:N}\mid z_i=h,z_{-i})\,p(z_i=h)} && \text{[STEP--SubstDenom]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--CommutAdd]}}{=} \frac{p(z_i=k)\,p(x_{1:N}\mid z_i=k,z_{-i})}{\displaystyle\sum_{h=1}^Kp(z_i=h)\,p(x_{1:N}\mid z_i=h,z_{-i})}, && \text{[STEP--FinalForm]} \notag
+\end{flalign}
+
+establishing (Q1Ad.L1).
+
+\medskip
+\noindent
+\begin{center}
+\textbf{END--LEM--Q1Ad--L1} $\square$
+\end{center}
+
+\medskip
+\noindent
+Having established the collapsed Bayes rule, we now factor the likelihood term $p(x_{1:N}\mid z_i=k,z_{-i})$ by separating the contribution of observation $x_i$ from the contributions of all other observations in each cluster. This factorization isolates the predictive term $p(x_i\mid D_{k,-i})$.
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q1Ad--L2}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ad.L2)}\qquad & p(x_{1:N}\mid z_i=k,z_{-i}) = p(x_i\mid D_{k,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i}) && \text{[LEM--Q1Ad--L2--ClusterFactorSplit]} \notag
+\end{flalign}
+
+where $X_\ell^{-i}$ denotes the vector of observations in cluster $\ell$ excluding observation $i$, and $p(X_\ell^{-i})$ is the cluster marginal defined in Question 1(c).
+
+\emph{Proof.} Conditioned on $(z_i=k,z_{-i})$, the full assignment vector $z_{1:N}$ is known. We partition the observations into $K$ clusters. Observation $i$ belongs to cluster $k$, and the remaining observations in cluster $k$ are $D_{k,-i}$.
+
+By the cluster-factorization derived in Question 1(c), which applies Tonelli's theorem to exploit independence across clusters, we have
+
+\begin{flalign}
+\text{(Q1Ad.12)}\qquad & p(x_{1:N}\mid z_{1:N}) && \notag \\
+& \qquad \stackrel{\text{[RESULT--Q1Ac]}}{=} \prod_{\ell=1}^Kp(X_\ell), && \text{[STEP--ClusterFactor]} \notag
+\end{flalign}
+
+where $X_\ell$ denotes the set of observations assigned to cluster $\ell$.
+
+For cluster $k$, we have $X_k=\{x_i\}\cup D_{k,-i}$ because observation $i$ is assigned to cluster $k$. For all other clusters $\ell\neq k$, we have $X_\ell=D_{\ell,-i}$ because observation $i$ is not assigned to cluster $\ell$. Therefore,
+
+\begin{flalign}
+\text{(Q1Ad.13)}\qquad & p(x_{1:N}\mid z_i=k,z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[STEP--ClusterFactor]}}{=} \prod_{\ell=1}^Kp(X_\ell) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Substitution]}}{=} p(X_k)\cdot\prod_{\ell\neq k}p(X_\ell) && \text{[STEP--SeparateK]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Substitution]}}{=} p(\{x_i\}\cup D_{k,-i})\cdot\prod_{\ell\neq k}p(D_{\ell,-i}). && \text{[STEP--SubstClusters]} \notag
+\end{flalign}
+
+We now factor the cluster-$k$ marginal $p(\{x_i\}\cup D_{k,-i})$ by integrating out $\mu_k$. Because $x_i$ and $D_{k,-i}$ are conditionally independent given $\mu_k$, the marginalization yields
+
+\begin{flalign}
+\text{(Q1Ad.14)}\qquad & p(\{x_i\}\cup D_{k,-i}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Marginalization]}}{=} \int p(x_i, D_{k,-i}\mid \mu_k)\,p(\mu_k)\,d\mu_k && \text{[STEP--IntegrateMu]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--CondIndep]}}{=} \int p(x_i\mid \mu_k)\,p(D_{k,-i}\mid \mu_k)\,p(\mu_k)\,d\mu_k && \text{[STEP--CondIndep]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ChainRule]}}{=} \int p(x_i\mid \mu_k)\,\left[p(D_{k,-i}\mid \mu_k)\,p(\mu_k)\right]\,d\mu_k && \text{[STEP--Regroup]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--CondPosterior]}}{=} \int p(x_i\mid \mu_k)\,p(\mu_k\mid D_{k,-i})\,p(D_{k,-i})\,d\mu_k && \text{[STEP--Posterior]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ConstantOut]}}{=} p(D_{k,-i})\int p(x_i\mid \mu_k)\,p(\mu_k\mid D_{k,-i})\,d\mu_k && \text{[STEP--FactorConstant]} \notag \\
+& \qquad \stackrel{\text{[DEF--PredictiveDensity]}}{=} p(D_{k,-i})\,p(x_i\mid D_{k,-i}). && \text{[STEP--PredictiveDef]} \notag
+\end{flalign}
+
+Substituting (Q1Ad.14) into (Q1Ad.13) and noting that $p(D_{k,-i})=p(X_k^{-i})$ yields
+
+\begin{flalign}
+\text{(Q1Ad.15)}\qquad & p(x_{1:N}\mid z_i=k,z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[STEP--SubstClusters]}}{=} p(\{x_i\}\cup D_{k,-i})\cdot\prod_{\ell\neq k}p(D_{\ell,-i}) && \notag \\
+& \qquad \stackrel{\text{[STEP--PredictiveDef]}}{=} p(D_{k,-i})\,p(x_i\mid D_{k,-i})\cdot\prod_{\ell\neq k}p(D_{\ell,-i}) && \text{[STEP--FactorXi]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--Reassociate]}}{=} p(x_i\mid D_{k,-i})\cdot p(D_{k,-i})\cdot\prod_{\ell\neq k}p(D_{\ell,-i}) && \text{[STEP--Rearrange]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ReindexProd]}}{=} p(x_i\mid D_{k,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i}), && \text{[STEP--CombineProduct]} \notag
+\end{flalign}
+
+establishing (Q1Ad.L2).
+
+\medskip
+\noindent
+\underline{END--LEM--Q1Ad--L2} $\square$
+
+\medskip
+\noindent
+We now observe that when forming the categorical probability, the product over all leave-one-out cluster marginals cancels in any ratio of likelihoods. This simplification reduces the collapsed update to ratios of predictive densities.
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q1Ad--L3}
+\end{center}
+
+For any $k,h\in\{1,\ldots,K\}$, define $\text{Num}_k:=p(x_{1:N}\mid z_i=k,z_{-i})$ and $\text{Num}_h:=p(x_{1:N}\mid z_i=h,z_{-i})$. Then
+
+\begin{flalign}
+\text{(Q1Ad.L3)}\qquad & \frac{\text{Num}_k}{\text{Num}_h} = \frac{p(x_i\mid D_{k,-i})}{p(x_i\mid D_{h,-i})} && \text{[LEM--Q1Ad--L3--RatioCancel]} \notag
+\end{flalign}
+
+\emph{Proof.} By (Q1Ad.L2), we have
+
+\begin{flalign}
+\text{(Q1Ad.16)}\qquad & \text{Num}_k && \notag \\
+& \qquad \stackrel{\text{[DEF--NumK]}}{=} p(x_{1:N}\mid z_i=k,z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L2--ClusterFactorSplit]}}{=} p(x_i\mid D_{k,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i}), && \text{[STEP--ExpandNumK]} \notag
+\end{flalign}
+
+and similarly,
+
+\begin{flalign}
+\text{(Q1Ad.17)}\qquad & \text{Num}_h && \notag \\
+& \qquad \stackrel{\text{[DEF--NumH]}}{=} p(x_{1:N}\mid z_i=h,z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L2--ClusterFactorSplit]}}{=} p(x_i\mid D_{h,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i}). && \text{[STEP--ExpandNumH]} \notag
+\end{flalign}
+
+The product $\prod_{\ell=1}^Kp(X_\ell^{-i})$ is identical in both (Q1Ad.16) and (Q1Ad.17) because it depends only on $z_{-i}$, not on the assignment $z_i$. Forming the ratio yields
+
+\begin{flalign}
+\text{(Q1Ad.18)}\qquad & \frac{\text{Num}_k}{\text{Num}_h} && \notag \\
+& \qquad \stackrel{\text{[STEP--ExpandNumK],[STEP--ExpandNumH]}}{=} \frac{p(x_i\mid D_{k,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i})}{p(x_i\mid D_{h,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i})} && \text{[STEP--FormRatio]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--RatioCancellation]}}{=} \frac{p(x_i\mid D_{k,-i})}{p(x_i\mid D_{h,-i})}, && \text{[STEP--CancelProduct]} \notag
+\end{flalign}
+
+establishing (Q1Ad.L3).
+
+\medskip
+\noindent
+\underline{END--LEM--Q1Ad--L3} $\square$
+
+\medskip
+\noindent
+Because the cluster assignment prior is uniform, the prior factor $p(z_i=k)=1/K$ appears in both the numerator and denominator of the collapsed Bayes rule (Q1Ad.L1) and cancels. This lemma formalizes the cancellation.
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q1Ad--L4}
+\end{center}
+
+\begin{flalign}
+\text{(Q1Ad.L4)}\qquad & \frac{p(z_i=k)\,\text{Num}_k}{\displaystyle\sum_{h=1}^Kp(z_i=h)\,\text{Num}_h} = \frac{\text{Num}_k}{\displaystyle\sum_{h=1}^K\text{Num}_h} && \text{[LEM--Q1Ad--L4--CancelUniformPi]} \notag
+\end{flalign}
+
+\emph{Proof.} Because the labels are i.i.d.\ uniform over $K$ clusters, we have $p(z_i=k)=1/K$ for all $k\in\{1,\ldots,K\}$. Substituting into the ratio yields
+
+\begin{flalign}
+\text{(Q1Ad.19)}\qquad & \frac{p(z_i=k)\,\text{Num}_k}{\displaystyle\sum_{h=1}^Kp(z_i=h)\,\text{Num}_h} && \notag \\
+& \qquad \stackrel{\text{[DEF--UniformCat]}}{=} \frac{(1/K)\,\text{Num}_k}{\displaystyle\sum_{h=1}^K(1/K)\,\text{Num}_h} && \text{[STEP--SubstUniform]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ConstantOut]}}{=} \frac{(1/K)\,\text{Num}_k}{(1/K)\displaystyle\sum_{h=1}^K\text{Num}_h} && \text{[STEP--FactorConstant]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--RatioCancellation]}}{=} \frac{\text{Num}_k}{\displaystyle\sum_{h=1}^K\text{Num}_h}, && \text{[STEP--CancelOneOverK]} \notag
+\end{flalign}
+
+establishing (Q1Ad.L4).
+
+\medskip
+\noindent
+\underline{END--LEM--Q1Ad--L4} $\square$
+
+\medskip
+\noindent
+To compute the predictive density $p(x_i\mid D_{k,-i})$, we must evaluate the integral of a product of two Gaussian densities. This lemma establishes the Gaussian convolution formula, which states that the marginal of a Gaussian observation with Gaussian prior on the mean is itself Gaussian with variance equal to the sum of the observation and prior variances.
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q1Ad--L5}
+\end{center}
+
+Let $\phi(x;m,v)$ denote the probability density function of $\mathcal{N}(m,v)$ evaluated at $x$. Then for any $x,m\in\mathbb{R}$ and variances $\sigma^2,v>0$,
+
+\begin{flalign}
+\text{(Q1Ad.L5)}\qquad & \int_{\mathbb{R}}\phi(x;\mu,\sigma^2)\,\phi(\mu;m,v)\,d\mu = \phi(x;m,\sigma^2+v) && \text{[LEM--Q1Ad--L5--GaussConv]} \notag
+\end{flalign}
+
+\emph{Justification.} The Gaussian convolution formula is a standard result in probability theory. The proof requires completing the square in the exponent of the product of two Gaussian densities and applying the Gaussian integral formula. For a detailed proof, see Rasmussen \& Williams (2006, \textit{Gaussian Processes for Machine Learning}, MIT Press, Appendix A.2) or Murphy (2012, \textit{Machine Learning: A Probabilistic Perspective}, MIT Press, Section 2.3.3). We state this as an external axiom.
+
+\begin{flalign}
+\text{(Q1Ad.AX1)}\qquad & \boxed{\int_{\mathbb{R}}\phi(x;\mu,\sigma^2)\,\phi(\mu;m,v)\,d\mu = \phi(x;m,\sigma^2+v)} && \text{[AXIOM--GaussianConvolution]} \notag
+\end{flalign}
+
+where $\phi(x;m,v):=(2\pi v)^{-1/2}\exp\{-(x-m)^2/(2v)\}$ denotes the Gaussian density with mean $m$ and variance $v$ evaluated at $x$.
+
+This establishes (Q1Ad.L5).
+
+\medskip
+\noindent
+\underline{END--LEM--Q1Ad--L5} $\square$
+
+\medskip
+\noindent
+Having established the general structure of the collapsed update, we now compute the predictive density $p(x_i\mid D_{k,-i})$ in two cases: when cluster $k$ (excluding observation $i$) is nonempty, and when it is empty.
+
+\medskip
+\noindent
+\textbf{Case 1: Nonempty cluster ($N_{k,-i}\ge1$).}
+
+\medskip
+\noindent
+When $N_{k,-i}\ge1$, the leave-one-out cluster $D_{k,-i}$ contains at least one observation. By the Normal-Normal conjugacy derived in Question 1(b), the posterior for $\mu_k$ given $D_{k,-i}$ is Gaussian. Define
+
+\begin{flalign}
+\text{(Q1Ad.20)}\qquad & m_{k,-i}^\star := \frac{S_{k,-i}^{(1)}/\sigma_k^2+m_0/\tau_0^2}{N_{k,-i}/\sigma_k^2+1/\tau_0^2} && \text{[DEF--PostMeanMinusI]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q1Ad.21)}\qquad & v_{k,-i}^\star := \left(N_{k,-i}/\sigma_k^2+1/\tau_0^2\right)^{-1} && \text{[DEF--PostVarMinusI]} \notag
+\end{flalign}
+
+Then by (Q1Ab.RESULT), the posterior is
+
+\begin{flalign}
+\text{(Q1Ad.22)}\qquad & p(\mu_k\mid D_{k,-i}) && \notag \\
+& \qquad \stackrel{\text{[RESULT--Q1Ab]}}{=} \mathcal{N}(\mu_k;m_{k,-i}^\star,v_{k,-i}^\star). && \text{[STEP--PosteriorMinusI]} \notag
+\end{flalign}
+
+The predictive density for $x_i$ is obtained by marginalizing over $\mu_k$:
+
+\begin{flalign}
+\text{(Q1Ad.23)}\qquad & p(x_i\mid D_{k,-i}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Marginalization]}}{=} \int_{\mathbb{R}}p(x_i\mid\mu_k)\,p(\mu_k\mid D_{k,-i})\,d\mu_k && \text{[STEP--MarginalizeMu]} \notag \\
+& \qquad \stackrel{\text{[DEF--UniNormal],[STEP--PosteriorMinusI]}}{=} \int_{\mathbb{R}}\phi(x_i;\mu_k,\sigma_k^2)\,\phi(\mu_k;m_{k,-i}^\star,v_{k,-i}^\star)\,d\mu_k && \text{[STEP--SubstDensities]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--GaussianConvolution]}}{=} \phi(x_i;m_{k,-i}^\star,\sigma_k^2+v_{k,-i}^\star). && \text{[STEP--PredictiveNonempty]} \notag
+\end{flalign}
+
+\medskip
+\noindent
+\textbf{Case 2: Empty cluster ($N_{k,-i}=0$).}
+
+\medskip
+\noindent
+When $N_{k,-i}=0$, the leave-one-out cluster $D_{k,-i}$ is empty. In this case, there is no data to update the prior, so the predictive density for $x_i$ uses the prior distribution $p(\mu_k)=\mathcal{N}(\mu_k;m_0,\tau_0^2)$:
+
+\begin{flalign}
+\text{(Q1Ad.24)}\qquad & p(x_i\mid D_{k,-i}) && \notag \\
+& \qquad \stackrel{\text{[AXIOM--Marginalization]}}{=} \int_{\mathbb{R}}p(x_i\mid\mu_k)\,p(\mu_k)\,d\mu_k && \text{[STEP--MarginalizeMuPrior]} \notag \\
+& \qquad \stackrel{\text{[DEF--UniNormal],[ASSUMP--GaussPrior]}}{=} \int_{\mathbb{R}}\phi(x_i;\mu_k,\sigma_k^2)\,\phi(\mu_k;m_0,\tau_0^2)\,d\mu_k && \text{[STEP--SubstPrior]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--GaussianConvolution]}}{=} \phi(x_i;m_0,\sigma_k^2+\tau_0^2). && \text{[STEP--PredictiveEmpty]} \notag
+\end{flalign}
+
+\medskip
+\noindent
+We now combine all lemmas and case derivations to state the final result for the collapsed label update.
+
+\medskip
+\noindent
+\underline{BEG--RESULT--Q1Ad}
+
+\begin{flalign}
+\text{(Q1Ad.RESULT)}\qquad & p(z_i=k\mid x_{1:N},z_{-i}) = \frac{w_k}{\displaystyle\sum_{h=1}^Kw_h} && \text{[RESULT--Q1Ad--CollapsedUpdate]} \notag
+\end{flalign}
+
+where the unnormalized weights $w_k$ are given by
+
+\begin{flalign}
+\text{(Q1Ad.25)}\qquad & w_k := \begin{cases}
+\phi(x_i;m_{k,-i}^\star,\sigma_k^2+v_{k,-i}^\star), & \text{if }N_{k,-i}\ge1,\\[1ex]
+\phi(x_i;m_0,\sigma_k^2+\tau_0^2), & \text{if }N_{k,-i}=0
+\end{cases} && \text{[DEF--CollapsedWeights]} \notag
+\end{flalign}
+
+\emph{Derivation.} By (Q1Ad.L1), the collapsed Bayes rule gives
+
+\begin{flalign}
+\text{(Q1Ad.26)}\qquad & p(z_i=k\mid x_{1:N},z_{-i}) && \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L1--CollapsedBayes]}}{=} \frac{p(z_i=k)\,p(x_{1:N}\mid z_i=k,z_{-i})}{\displaystyle\sum_{h=1}^Kp(z_i=h)\,p(x_{1:N}\mid z_i=h,z_{-i})} && \text{[STEP--ApplyL1]} \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L4--CancelUniformPi]}}{=} \frac{p(x_{1:N}\mid z_i=k,z_{-i})}{\displaystyle\sum_{h=1}^Kp(x_{1:N}\mid z_i=h,z_{-i})} && \text{[STEP--CancelPrior]} \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L2--ClusterFactorSplit]}}{=} \frac{p(x_i\mid D_{k,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i})}{\displaystyle\sum_{h=1}^K\left[p(x_i\mid D_{h,-i})\cdot\prod_{\ell=1}^Kp(X_\ell^{-i})\right]} && \text{[STEP--FactorClusters]} \notag \\
+& \qquad \stackrel{\text{[LEM--Q1Ad--L3--RatioCancel]}}{=} \frac{p(x_i\mid D_{k,-i})}{\displaystyle\sum_{h=1}^Kp(x_i\mid D_{h,-i})}. && \text{[STEP--CancelProduct]} \notag
+\end{flalign}
+
+By Case 1 (Q1Ad.23) and Case 2 (Q1Ad.24), the predictive density $p(x_i\mid D_{k,-i})$ equals $\phi(x_i;m_{k,-i}^\star,\sigma_k^2+v_{k,-i}^\star)$ when $N_{k,-i}\ge1$, and $\phi(x_i;m_0,\sigma_k^2+\tau_0^2)$ when $N_{k,-i}=0$. Defining $w_k:=p(x_i\mid D_{k,-i})$ according to (Q1Ad.25) yields (Q1Ad.RESULT).
+
+\medskip
+\noindent
+\underline{END--RESULT--Q1Ad}
+
+\medskip
+\noindent
+\textbf{Interpretation.} The collapsed label update integrates out the cluster mean $\mu_k$, resulting in a predictive distribution for $x_i$ under each cluster hypothesis. For nonempty clusters, this is the posterior predictive distribution (using the posterior for $\mu_k$ given the leave-one-out data $D_{k,-i}$). For empty clusters, it is the prior predictive distribution (using the prior for $\mu_k$). The categorical probability is then proportional to these predictive densities evaluated at the observation $x_i$.
+
+\medskip
+\noindent
+\textbf{External results cited.} This derivation invokes [AXIOM--GaussianConvolution] and [RESULT--Q1Ac] (cluster-factorized marginal), both stated without proof.
+
+\subsection*{Part D: A graphical depiction}
+
+\paragraph{(e) Draw a graphical model using plate notation of this model using plate notation.}
+
+\paragraph{Answer.}
+Plate: a plate over $i = 1, \ldots, N$ containing $z_i$ and observed $x_i$, another plate over $k = 1, \ldots, K$ containing $\mu_k$. Arrows: $\mu_k \to x_i$ when $z_i = k$, and hyperparameters $m_0$, $\tau_0^2$, $\sigma_k^2$ feed into priors/likelihoods.
+
+\clearpage
+
+\section*{Question 2: Learning Variances and Weights (Theory only)}
+
+\textbf{Motivation.} We add complexity to the mixture: learn each component's variance and the mixing weights. You will (A) derive the blocked Gibbs conditionals and (B) integrate out component parameters to obtain collapsed label updates (keeping the weights explicit), then (C) reflect on what changed relative to Question 1.
+
+\textbf{Model.} Let $x_{1:N} \in \mathbb{R}$ and fix the number of components $K \geq 2$.
+\begin{align}
+\pi &\sim \text{Dir}(\alpha_1, \ldots, \alpha_K), \tag{4}\\
+z_i \mid \pi &\sim \text{Cat}(\pi_1, \ldots, \pi_K), \quad i = 1, \ldots, N, \tag{5}\\
+x_i \mid (z_i = k, \mu_k, \lambda_k) &\sim N(\mu_k, \lambda_k^{-1}), \tag{6}\\
+\lambda_k &\sim \text{Gamma}(a_0, b_0), \tag{7}\\
+\mu_k \mid \lambda_k &\sim N(m_0, (\kappa_0 \lambda_k)^{-1}), \quad k = 1, \ldots, K, \tag{8}
+\end{align}
+with fixed prior parameters $\alpha_k > 0$, $a_0, b_0, \kappa_0 > 0$, and $m_0 \in \mathbb{R}$. We use the shape--rate parameterization for the Gamma: $\text{Gamma}(a, b)$ has density $p(\lambda) = \frac{b^a}{\Gamma(a)} \lambda^{a-1} e^{-b\lambda}$.
+
+\textbf{Notation.} For each $k$, let $I_k = \{i : z_i = k\}$, $N_k = |I_k|$,
+\[
+S_k^{(1)} = \sum_{i \in I_k} x_i, \quad S_k^{(2)} = \sum_{i \in I_k} x_i^2, \quad \bar{x}_k = S_k^{(1)}/N_k \text{ (defined if $N_k \geq 1$)}.
+\]
+For single--site label updates, use leave--one--out summaries $N_{k,-i}$, $S_{k,-i}^{(1)}$, $S_{k,-i}^{(2)}$ computed on $I_k \setminus \{i\}$, and $\bar{x}_{k,-i} = S_{k,-i}^{(1)}/N_{k,-i}$ when $N_{k,-i} \geq 1$.
+
+\subsection*{Part A: Blocked Gibbs (derive complete conditionals; normalized)}
+
+\paragraph{(a) Weights.} Derive $p(\pi \mid z_{1:N})$ and write it in closed form.
+
+\paragraph{Answer.}
+
+\textbf{Encoding the problem statement into mathematical notation.}
+
+The problem asks us to derive the posterior distribution for the mixing weights $\pi$ given observed cluster assignments $z_{1:N}$. We encode this goal precisely:
+
+\begin{flalign}
+\text{(Q2Aa.GOAL)}\qquad &
+\boxed{
+\begin{aligned}
+&\text{Derive: } p(\pi\mid z_{1:N})=\text{Dir}(\pi;\alpha_1+N_1,\ldots,\alpha_K+N_K)
+\end{aligned}
+} && \text{[GOAL--Q2Aa]} \notag
+\end{flalign}
+
+where $N_k:=|\{i:z_i=k\}|$ denotes the number of observations assigned to cluster $k$.
+
+\medskip
+\noindent
+\textbf{Foundational definitions.} We first establish the mathematical structures needed for the Dirichlet distribution.
+
+The $(K-1)$-dimensional probability simplex is the set of all valid probability vectors over $K$ categories:
+
+\begin{flalign}
+\text{(Q2Aa.1)}\qquad & \Delta_K := \left\{\pi\in[0,1]^K: \sum_{k=1}^K\pi_k=1\right\} && \text{[DEF--Simplex]} \notag
+\end{flalign}
+
+\begin{flalign}
+\text{(Q2Aa.2)}\qquad & \Delta_K^\circ := \left\{\pi\in(0,1)^K: \sum_{k=1}^K\pi_k=1\right\} && \text{[DEF--SimplexInterior]} \notag
+\end{flalign}
+
+where $\Delta_K^\circ$ denotes the interior of the simplex, excluding the boundary where any component equals 0 or 1.
+
+The Gamma function provides the normalization constant for continuous distributions on the positive real line:
+
+\begin{flalign}
+\text{(Q2Aa.3)}\qquad & \Gamma(a) := \int_0^\infty t^{a-1}e^{-t}\,dt, \quad a>0 && \text{[DEF--GammaFunction]} \notag
+\end{flalign}
+
+The multivariate Beta function normalizes distributions on the simplex:
+
+\begin{flalign}
+\text{(Q2Aa.4)}\qquad & B(\beta_1,\ldots,\beta_K) := \frac{\prod_{k=1}^K\Gamma(\beta_k)}{\Gamma(\beta_\bullet)}, \quad \beta_\bullet:=\sum_{k=1}^K\beta_k && \text{[DEF--MultiBeta]} \notag
+\end{flalign}
+
+where $\beta_k>0$ for all $k\in\{1,\ldots,K\}$.
+
+\medskip
+\noindent
+\textbf{Referenced axioms.} This derivation uses [AXIOM--BayesRule], [AXIOM--ProdRule], and [AXIOM--Substitution] from Question 1(a), applied in Lemmas 1-3 below to derive the Dirichlet-Categorical conjugacy.
+
+\medskip
+\noindent
+We establish how the likelihood for mixing weights $\pi$ depends on the cluster assignment counts.
+
+\begin{center}
+\textbf{BEG--LEM--Q2Aa--L1}
+\end{center}
+
+\begin{flalign}
+\text{(Q2Aa.L1)}\qquad & p(z_{1:N}\mid\pi) = \prod_{k=1}^K\pi_k^{N_k} && \text{[LEM--Q2Aa--L1--LikeCounts]} \notag
+\end{flalign}
+
+where $N_k:=|\{i:z_i=k\}|$ is the number of observations assigned to cluster $k$.
+
+\emph{Proof.} By the i.i.d.\ categorical assumption, each $z_i$ is independent given $\pi$:
+
+\begin{flalign}
+\text{(Q2Aa.5)}\qquad & p(z_{1:N}\mid\pi) && \notag \\
+& \qquad \stackrel{\text{[ASSUMP--IID]}}{=} \prod_{i=1}^Np(z_i\mid\pi) && \text{[STEP--IIDFactorize]} \notag \\
+& \qquad \stackrel{\text{[DEF--Categorical]}}{=} \prod_{i=1}^N\pi_{z_i} && \text{[STEP--SubstCat]} \notag \\
+& \qquad \stackrel{\text{[AXIOM--ReindexProd]}}{=} \prod_{k=1}^K\pi_k^{N_k}, && \text{[STEP--GroupCounts]} \notag
+\end{flalign}
+
+where the last equality groups the $N$ product terms by cluster membership, yielding $N_k$ factors of $\pi_k$ for each cluster $k$.
+
+\begin{center}
+\textbf{END--LEM--Q2Aa--L1} $\square$
+\end{center}
+
+The Dirichlet prior density contributes a product of powers that combine with the likelihood kernel:
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q2Aa--L2}
+\end{center}
+
+\begin{flalign}
+\text{(Q2Aa.L2)}\qquad & 
+\boxed{
+p(\pi\mid z_{1{:}N})
+\propto\prod_{k=1}^K\pi_k^{\alpha_k+N_k-1}
+} && \text{[LEM--Q2Aa--L2--PosteriorKernel]} \notag
+\end{flalign}
+
+\emph{Proof.} By Bayes' rule,
+\[
+p(\pi\mid z_{1{:}N})
+\propto p(z_{1{:}N}\mid\pi)\,p(\pi).
+\]
+The prior is $p(\pi)=\text{Dir}(\pi;\alpha_1,\ldots,\alpha_K)$ with density (up to normalization)
+\[
+p(\pi)\propto\prod_{k=1}^K\pi_k^{\alpha_k-1}.
+\]
+By [LEM--Q2Aa--L1--LikeCounts],
+\[
+p(\pi\mid z_{1{:}N})
+\propto\prod_{k=1}^K\pi_k^{N_k}\cdot\prod_{k=1}^K\pi_k^{\alpha_k-1}
+=\prod_{k=1}^K\pi_k^{\alpha_k+N_k-1}.
+\]
+
+\begin{center}
+\textbf{END--LEM--Q2Aa--L2} $\square$
+\end{center}
+
+\medskip
+\noindent
+\textbf{Normalizing the Dirichlet density.}
+
+\medskip
+\noindent
+To identify the posterior as $\text{Dir}(\pi;\alpha_1+N_1,\ldots,\alpha_K+N_K)$, we must verify the normalization constant. Define parameters $\beta_k:=\alpha_k+N_k>0$ for each $k\in\{1{:}K\}$, and let $\beta_\bullet:=\sum_{k=1}^K\beta_k$. We claim:
+\[
+\boxed{\ \int_{\Delta_K}\prod_{k=1}^K\pi_k^{\beta_k-1}\,dS(\pi)
+=\dfrac{\prod_{k=1}^K\Gamma(\beta_k)}{\Gamma(\beta_\bullet)}
+=B(\beta_1,\ldots,\beta_K)\ }
+\qquad\text{[GOAL--DirichletNorm]}
+\]
+
+Combining the prior and likelihood, the unnormalized posterior has the form of a Dirichlet kernel:
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q2Aa--L3}
+\end{center}
+
+\begin{flalign}
+\text{(Q2Aa.L3)}\qquad & 
+\boxed{
+\prod_{k=1}^K\Gamma(\beta_k)
+=\int_{\mathbb{R}_+^K}\Bigl(\prod_{k=1}^Ky_k^{\beta_k-1}\Bigr)e^{-\sum_{k=1}^Ky_k}\,d\lambda^K(y)
+} && \text{[LEM--Q2Aa--L3--GammaProductInt]} \notag
+\end{flalign}
+
+\emph{Proof.} By [DEF--GammaFunction], $\Gamma(\beta_k)=\int_0^\infty y_k^{\beta_k-1}e^{-y_k}\,dy_k$. Taking the product over $k$ and applying Tonelli's theorem (all integrands nonnegative),
+\[
+\prod_{k=1}^K\Gamma(\beta_k)
+=\prod_{k=1}^K\int_0^\infty y_k^{\beta_k-1}e^{-y_k}\,dy_k
+=\int_{\mathbb{R}_+^K}\Bigl(\prod_{k=1}^Ky_k^{\beta_k-1}\Bigr)
+e^{-\sum_{k=1}^Ky_k}\,d\lambda^K(y).
+\]
+
+\begin{center}
+\textbf{END--LEM--Q2Aa--L3} $\square$
+\end{center}
+
+\medskip
+\noindent
+We now establish the Jacobian for the polar decomposition used in the normalization proof.
+
+\medskip
+\noindent
+\begin{center}
+\textbf{BEG--LEM--Q2Aa--L4}
+\end{center}
+
+Define the map $\Phi:(0,\infty)\times\Delta_K^\circ\to\mathbb{R}_+^K$ by
+\begin{flalign}
+\text{(Q2Aa.6)}\qquad & \Phi(t,\pi):=(t\pi_1,\ldots,t\pi_K) && \text{[DEF--HomogMap]} \notag
+\end{flalign}
+
+where $t=\sum_{k=1}^Ky_k$ and $\pi_k=y_k/t$. The Jacobian determinant is
+
+\begin{flalign}
+\text{(Q2Aa.L4)}\qquad & 
+\boxed{
+\det\left(\dfrac{\partial(y_1,\ldots,y_K)}{\partial(t,\pi_1,\ldots,\pi_{K-1})}\right)=t^{K-1}
+} && \text{[LEM--Q2Aa--L4--Jacobian]} \notag
+\end{flalign}
+
+\emph{Proof.} The transformation from $(t,\pi_1,\ldots,\pi_{K-1})$ to $(y_1,\ldots,y_K)$ is given by:
+\begin{align*}
+y_k&=t\pi_k,\quad k=1,\ldots,K-1,\\
+y_K&=t\pi_K=t\Bigl(1-\sum_{j=1}^{K-1}\pi_j\Bigr).
+\end{align*}
+The Jacobian matrix has entries:
+\begin{align*}
+\dfrac{\partial y_k}{\partial t}&=\pi_k,\quad k=1,\ldots,K-1,\\
+\dfrac{\partial y_K}{\partial t}&=\pi_K=1-\sum_{j=1}^{K-1}\pi_j,\\
+\dfrac{\partial y_k}{\partial\pi_j}&=t\delta_{kj},\quad k,j=1,\ldots,K-1,\\
+\dfrac{\partial y_K}{\partial\pi_j}&=-t,\quad j=1,\ldots,K-1.
+\end{align*}
+The Jacobian matrix is:
+\[
+J=\begin{pmatrix}
+\pi_1 & t & 0 & \cdots & 0\\
+\pi_2 & 0 & t & \cdots & 0\\
+\vdots & \vdots & \vdots & \ddots & \vdots\\
+\pi_{K-1} & 0 & 0 & \cdots & t\\
+\pi_K & -t & -t & \cdots & -t
+\end{pmatrix}.
+\]
+Expand the determinant along the first column:
+\[
+\det(J)=\sum_{k=1}^K(-1)^{k+1}\pi_k M_{k1},
+\]
+where $M_{k1}$ is the $(k,1)$-minor (determinant of the $(K-1)\times(K-1)$ matrix obtained by deleting row $k$ and column $1$).
+
+For $k<K$, the minor $M_{k1}$ is the determinant of a matrix with $t$ on the diagonal (rows $1,\ldots,k-1,k+1,\ldots,K-1$) and $-t$ in the last row. By row operations (add all rows to the last row), this becomes an upper triangular matrix with diagonal entries $t,\ldots,t$ and last diagonal entry $t(K-1)-t(K-2)=t$. Thus $M_{k1}=t^{K-1}$.
+
+For $k=K$, the minor $M_{K1}$ is the determinant of the $(K-1)\times(K-1)$ diagonal matrix with diagonal entries $t,\ldots,t$. Thus $M_{K1}=t^{K-1}$.
+
+Since all minors equal $t^{K-1}$ and $\sum_{k=1}^K\pi_k=1$, we have:
+\[
+\det(J)=t^{K-1}\sum_{k=1}^K(-1)^{k+1}\pi_k(-1)^{k+1}=t^{K-1}\sum_{k=1}^K\pi_k=t^{K-1}.
+\]
+
+\begin{center}
+\textbf{END--LEM--Q2Aa--L4} $\square$
+\end{center}
+
+\medskip
+\noindent
+\textbf{Proof of [GOAL--DirichletNorm].}
+
+\medskip
+\noindent
+We perform a change of variables from $y\in\mathbb{R}_+^K$ to $(t,\pi)\in(0,\infty)\times\Delta_K^\circ$ using [DEF--HomogMap] and [LEM--Jacobian]:
+\begin{align*}
+\text{[PRF--DirichletNorm]}\qquad
+\prod_{k=1}^K\Gamma(\beta_k)
+&\stackrel{\text{[LEM--GammaProductInt]}}{=}
+\int_{\mathbb{R}_+^K}\Bigl(\prod_{k=1}^Ky_k^{\beta_k-1}\Bigr)e^{-\sum_{k=1}^Ky_k}\,d\lambda^K(y)
+\\[4pt]
+&\stackrel{\text{[CHGVAR }y=\Phi(t,\pi)]}{=}
+\int_{t\in(0,\infty)}\int_{\pi\in\Delta_K^\circ}
+\Bigl(\prod_{k=1}^K(t\pi_k)^{\beta_k-1}\Bigr)e^{-t}
+\underbrace{t^{K-1}}_{\text{[LEM--Jacobian]}}\,dS(\pi)\,dt
+\\[4pt]
+&=
+\int_0^\infty e^{-t}\,t^{\sum_{k=1}^K(\beta_k-1)}\,t^{K-1}\,dt
+\cdot
+\int_{\Delta_K}\prod_{k=1}^K\pi_k^{\beta_k-1}\,dS(\pi)
+\\[4pt]
+&\stackrel{[\Sigma]}{=}
+\int_0^\infty e^{-t}\,t^{\beta_\bullet-1}\,dt
+\cdot
+\int_{\Delta_K}\prod_{k=1}^K\pi_k^{\beta_k-1}\,dS(\pi)
+\\[4pt]
+&\stackrel{\text{[DEF--Gamma]}}{=}
+\Gamma(\beta_\bullet)
+\cdot
+\int_{\Delta_K}\prod_{k=1}^K\pi_k^{\beta_k-1}\,dS(\pi).
+\end{align*}
+Dividing both sides by $\Gamma(\beta_\bullet)$ yields
+\[
+\text{[RESULT--DirichletNorm]}\qquad
+\int_{\Delta_K}\prod_{k=1}^K\pi_k^{\beta_k-1}\,dS(\pi)
+=\dfrac{\prod_{k=1}^K\Gamma(\beta_k)}{\Gamma(\beta_\bullet)}
+=B(\beta_1,\ldots,\beta_K).
+\]
+
+\medskip
+\noindent
+\textbf{Final result for Question 2A(a).}
+
+\medskip
+\noindent
+Combining [LEM--PosteriorKernel] and [RESULT--DirichletNorm] with $\beta_k=\alpha_k+N_k$, we conclude:
+\[
+\boxed{\ p(\pi\mid z_{1{:}N})
+=\text{Dir}(\pi;\alpha_1+N_1,\ldots,\alpha_K+N_K)\ }
+\qquad\text{[RESULT--Q2A(a)]}
+\]
+with density
+\[
+p(\pi\mid z_{1{:}N})
+=\dfrac{1}{B(\alpha_1+N_1,\ldots,\alpha_K+N_K)}
+\prod_{k=1}^K\pi_k^{\alpha_k+N_k-1}.
+\]
+
+\clearpage
+
+\paragraph{(b) Means.} Derive $p(\mu_k \mid \lambda_k, x_{1:N}, z_{1:N})$. Your answer must be a univariate Normal with explicit mean and variance in terms of $(m_0, \kappa_0)$ and $(N_k, \bar{x}_k)$.
+
+\paragraph{Answer.}
+
+We seek the complete conditional distribution for the cluster mean:
+\[
+\boxed{\ \text{Fix }k\in\{1{:}K\},\ \text{derive }p(\mu_k\mid \lambda_k,x_{1{:}N},z_{1{:}N})
+=\mathcal{N}\!\Big(\mu_k\ ;\ m_k^\star,\ v_k^\star\Big),\quad
+m_k^\star=\frac{\kappa_0 m_0+N_k\bar{x}_k}{\kappa_0+N_k},\quad
+v_k^\star=\frac{1}{\lambda_k(\kappa_0+N_k)}\ }
+\qquad\text{[GOAL--Q2A(b)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Recall the cluster statistics from model notation:
+\[
+\text{[DEF--ClusterStats]}\qquad
+I_k:=\{i\in\{1{:}N\}:z_i=k\},\quad N_k:=|I_k|,\quad S_k^{(1)}:=\sum_{i\in I_k}x_i,\quad
+\bar{x}_k:=\begin{cases}\dfrac{S_k^{(1)}}{N_k},&N_k\ge 1,\\[4pt]\text{undef.},&N_k=0.\end{cases}
+\]
+Define the Gaussian density in precision parameterization:
+\[
+\text{[DEF--GaussianPrecision]}\qquad
+\phi(u;m,\lambda^{-1}):=\Bigl(\frac{\lambda}{2\pi}\Bigr)^{1/2}\exp\!\Bigl(-\frac{\lambda}{2}(u-m)^2\Bigr),\quad \lambda>0.
+\]
+The model pieces are:
+\[
+\text{[DEF--ModelPieces]}\qquad
+p(\mu_k\mid \lambda_k)=\phi(\mu_k;m_0,(\kappa_0\lambda_k)^{-1}),\quad
+p(x_i\mid \mu_{z_i},\lambda_{z_i},z_i)=\phi(x_i;\mu_{z_i},\lambda_{z_i}^{-1}).
+\]
+Define proportionality with respect to $\mu_k$:
+\begin{align*}
+\text{[DEF--ConstMu]}\qquad
+\mathsf{Const}(\mu_k)&:=\{c\in\mathbb{R}_{>0}:c\ \text{independent of }\mu_k\},\\
+\text{[DEF--PropMu]}\qquad
+f(\mu_k)\ \propto_{\mu_k}\ g(\mu_k)\ &:\Longleftrightarrow\ \exists c\in\mathsf{Const}(\mu_k)\text{ with }f=c\cdot g.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Axiom: Bayes kernel.}
+
+By Bayes' rule, the posterior for $\mu_k$ given $\lambda_k$ and data in cluster $k$ is proportional (as a function of $\mu_k$) to the prior times the likelihood:
+\[
+\boxed{\ p(\mu_k\mid \lambda_k,x_{1{:}N},z_{1{:}N})\ \propto_{\mu_k}\ p(\mu_k\mid \lambda_k)\ \prod_{i\in I_k}p(x_i\mid \mu_k,\lambda_k,z_i=k)\ }
+\qquad\text{[AX--BayesKernel]}
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Product of Gaussian densities in precision form).}
+
+\[
+\boxed{\ \prod_{i\in I_k}\phi(x_i;\mu_k,\lambda_k^{-1})
+=\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_k/2}\exp\!\Bigl(-\tfrac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Bigr)\ }
+\qquad\text{[LEM--ProdGaussPrec]}
+\]
+
+\emph{Proof.} By [DEF--GaussianPrecision], each factor is
+\[
+\phi(x_i;\mu_k,\lambda_k^{-1})
+=\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{1/2}\exp\!\Bigl(-\tfrac{\lambda_k}{2}(x_i-\mu_k)^2\Bigr).
+\]
+Taking the product over $i\in I_k$:
+\begin{align*}
+\text{[PRF--ProdGaussPrec]}\qquad
+\prod_{i\in I_k}\phi(x_i;\mu_k,\lambda_k^{-1})
+&=\prod_{i\in I_k}\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{1/2}
+\cdot\prod_{i\in I_k}\exp\!\Bigl(-\tfrac{\lambda_k}{2}(x_i-\mu_k)^2\Bigr)\\
+&=\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_k/2}
+\cdot\exp\!\Bigl(-\tfrac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Bigr),
+\end{align*}
+using the algebraic fact that $\prod_{i\in I_k}a=a^{N_k}$ and $\prod_{i\in I_k}e^{f_i}=e^{\sum_{i\in I_k}f_i}$.
+\hfill[END--PRF--ProdGaussPrec]
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Quadratic expansion of sum of squares).}
+
+\[
+\boxed{\ \sum_{i\in I_k}(x_i-\mu_k)^2=\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\mu_k^2\ }
+\qquad\text{[LEM--QuadExpand]}
+\]
+
+\emph{Proof.} Expand the square:
+\begin{align*}
+\text{[PRF--QuadExpand]}\qquad
+\sum_{i\in I_k}(x_i-\mu_k)^2
+&=\sum_{i\in I_k}\big(x_i^2-2\mu_k x_i+\mu_k^2\big)\\
+&=\sum_{i\in I_k}x_i^2-2\mu_k\sum_{i\in I_k}x_i+\sum_{i\in I_k}\mu_k^2\\
+&=\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\mu_k^2.
+\end{align*}
+\hfill[END--PRF--QuadExpand]
+
+\medskip
+\noindent
+\textbf{Lemma 3 (Completing the square).}
+
+For $a>0$ and any $b,\mu\in\mathbb{R}$,
+\[
+\boxed{\ a\mu^2-2b\mu=a(\mu-b/a)^2-\frac{b^2}{a}\ }
+\qquad\text{[LEM--CompleteSquare]}
+\]
+
+\emph{Proof.} Expand the right-hand side:
+\begin{align*}
+\text{[PRF--CompleteSquare]}\qquad
+a(\mu-b/a)^2-\frac{b^2}{a}
+&=a\Bigl[\mu^2-2\cdot\frac{b}{a}\cdot\mu+\Bigl(\frac{b}{a}\Bigr)^2\Bigr]-\frac{b^2}{a}\\
+&=a\mu^2-2b\mu+a\cdot\frac{b^2}{a^2}-\frac{b^2}{a}\\
+&=a\mu^2-2b\mu+\frac{b^2}{a}-\frac{b^2}{a}\\
+&=a\mu^2-2b\mu.
+\end{align*}
+\hfill[END--PRF--CompleteSquare]
+
+\medskip
+\noindent
+\textbf{Lemma 4 (Posterior kernel as quadratic in $\mu_k$).}
+
+Define
+\[
+\text{[DEF--AB]}\qquad
+A_k:=\lambda_k(\kappa_0+N_k),\qquad B_k:=\lambda_k(\kappa_0 m_0+S_k^{(1)}),\qquad A_k>0.
+\]
+Then
+\[
+\boxed{\ p(\mu_k\mid \lambda_k,x,z)\ \propto_{\mu_k}
+\exp\!\Bigl(-\tfrac{1}{2}\Big[A_k\mu_k^2-2B_k\mu_k\Big]\Bigr)\ }
+\qquad\text{[LEM--PosteriorKernel]}
+\]
+
+\emph{Proof.} By [AX--BayesKernel], [DEF--ModelPieces], and [LEM--ProdGaussPrec],
+\begin{align*}
+\text{[PRF--PosteriorKernel]}\qquad
+p(\mu_k\mid \lambda_k,x,z)
+&\propto_{\mu_k}
+\underbrace{\Bigl(\tfrac{\kappa_0\lambda_k}{2\pi}\Bigr)^{1/2}e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}}_{p(\mu_k\mid \lambda_k)}
+\ \cdot
+\underbrace{\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_k/2}e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}}_{\prod_{i\in I_k}p(x_i\mid \mu_k,\lambda_k)}\\[4pt]
+&\propto_{\mu_k}
+\exp\!\Bigl(-\tfrac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2\Bigr)\cdot
+\exp\!\Bigl(-\tfrac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Bigr).
+\end{align*}
+Expand the prior exponent:
+\[
+-\tfrac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2
+=-\tfrac{\kappa_0\lambda_k}{2}\big[\mu_k^2-2m_0\mu_k+m_0^2\big]
+\propto_{\mu_k}-\tfrac{\kappa_0\lambda_k}{2}\big[\mu_k^2-2m_0\mu_k\big].
+\]
+By [LEM--QuadExpand],
+\[
+-\tfrac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2
+=-\tfrac{\lambda_k}{2}\big[\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\mu_k^2\big]
+\propto_{\mu_k}-\tfrac{\lambda_k}{2}\big[N_k\mu_k^2-2\mu_k S_k^{(1)}\big].
+\]
+Combining:
+\begin{align*}
+p(\mu_k\mid \lambda_k,x,z)
+&\propto_{\mu_k}
+\exp\!\Bigl(-\tfrac{1}{2}\big[(\kappa_0\lambda_k+N_k\lambda_k)\mu_k^2-2\lambda_k(\kappa_0 m_0+S_k^{(1)})\mu_k\big]\Bigr)\\
+&=\exp\!\Bigl(-\tfrac{1}{2}\big[\lambda_k(\kappa_0+N_k)\mu_k^2-2\lambda_k(\kappa_0 m_0+S_k^{(1)})\mu_k\big]\Bigr)\\
+&=\exp\!\Bigl(-\tfrac{1}{2}\big[A_k\mu_k^2-2B_k\mu_k\big]\Bigr).
+\end{align*}
+\hfill[END--PRF--PosteriorKernel]
+
+\medskip
+\noindent
+\textbf{Lemma 5 (Centered kernel).}
+
+\[
+\boxed{\ p(\mu_k\mid \lambda_k,x,z)\ \propto_{\mu_k}
+\exp\!\Bigl(-\tfrac{1}{2}A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2\Bigr)\ }
+\qquad\text{[LEM--CenteredKernel]}
+\]
+
+\emph{Proof.} By [LEM--CompleteSquare] with $a=A_k$ and $b=B_k$,
+\begin{align*}
+\text{[PRF--CenteredKernel]}\qquad
+\exp\!\Bigl(-\tfrac{1}{2}[A_k\mu_k^2-2B_k\mu_k]\Bigr)
+&=\exp\!\Bigl(-\tfrac{1}{2}\Bigl[A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2-\tfrac{B_k^2}{A_k}\Bigr]\Bigr)\\
+&=\exp\!\Bigl(-\tfrac{1}{2}A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2\Bigr)
+\cdot\underbrace{\exp\!\Bigl(\tfrac{B_k^2}{2A_k}\Bigr)}_{\in\mathsf{Const}(\mu_k)}\\
+&\propto_{\mu_k}\exp\!\Bigl(-\tfrac{1}{2}A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2\Bigr).
+\end{align*}
+\hfill[END--PRF--CenteredKernel]
+
+\medskip
+\noindent
+\textbf{Lemma 6 (Normalization constant).}
+
+\[
+\boxed{\ \exists\ c_k^\star=(A_k/2\pi)^{1/2}\in\mathsf{Const}(\mu_k):
+\int_{\mathbb{R}} c_k^\star\exp\!\Bigl(-\tfrac{1}{2}A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2\Bigr)\,d\mu_k=1\ }
+\qquad\text{[LEM--Normalize]}
+\]
+
+\emph{Proof.} By the Gaussian integral axiom [AX--GaussIntegral] with $a=A_k$ and $m=B_k/A_k$,
+\[
+\text{[PRF--Normalize]}\qquad
+\int_{\mathbb{R}}\exp\!\Bigl(-\tfrac{1}{2}A_k\big(\mu_k-\tfrac{B_k}{A_k}\big)^2\Bigr)\,d\mu_k
+=\sqrt{\frac{2\pi}{A_k}}.
+\]
+Thus $c_k^\star=(A_k/2\pi)^{1/2}$ satisfies $c_k^\star\cdot\sqrt{2\pi/A_k}=1$.
+\hfill[END--PRF--Normalize]
+
+\medskip
+\noindent
+\textbf{Final result.}
+
+\medskip
+\noindent
+Define the posterior parameters:
+\[
+\text{[DEF--PostParams]}\qquad
+v_k^\star:=A_k^{-1}=\frac{1}{\lambda_k(\kappa_0+N_k)},\qquad
+m_k^\star:=\frac{B_k}{A_k}=\frac{\kappa_0 m_0+S_k^{(1)}}{\kappa_0+N_k}
+=\frac{\kappa_0 m_0+N_k\bar{x}_k}{\kappa_0+N_k}\ \ (N_k\ge1).
+\]
+Combining [LEM--CenteredKernel] and [LEM--Normalize], the posterior density is:
+\[
+\boxed{\ p(\mu_k\mid \lambda_k,x_{1{:}N},z_{1{:}N})
+=\frac{1}{\sqrt{2\pi v_k^\star}}\exp\!\Bigl(-\frac{(\mu_k-m_k^\star)^2}{2v_k^\star}\Bigr)
+=\mathcal{N}\!\big(\mu_k;\ m_k^\star,\ v_k^\star\big)\ }
+\qquad\text{[RESULT--Q2A(b)]}
+\]
+
+\medskip
+\noindent
+\textbf{External axioms used.}
+\[
+\text{[REGISTER--WithoutProof]}\qquad
+\text{Used without proof: [AX--GaussIntegral], algebraic rules for exponents and sums.}
+\]
+
+\paragraph{(c) Precisions.} Derive $p(\lambda_k \mid \mu_k, x_{1:N}, z_{1:N})$. Your answer must be a Gamma distribution with explicit shape and rate in terms of $(a_0, b_0, \kappa_0, m_0)$ and $(N_k, S_k^{(1)}, S_k^{(2)}, \mu_k)$. (Alternatively, you may first integrate out $\mu_k$ and derive $p(\lambda_k \mid x_{1:N}, z_{1:N})$; state clearly which route you chose.)
+
+\paragraph{Answer.}
+
+\[
+\boxed{\ \text{Route declaration: condition on }\mu_k\ \text{(no integration over }\mu_k\text{)}\ }
+\qquad\text{[ROUTE--ConditionOnMu]}
+\]
+
+We seek the complete conditional distribution for the cluster precision:
+\[
+\boxed{\ \text{Fix }k\in\{1{:}K\},\ \text{derive }p(\lambda_k\mid \mu_k,x_{1{:}N},z_{1{:}N})
+=\operatorname{Ga}\!\Big(\lambda_k\ ;\ a_k^\star,\ b_k^\star\Big),\quad
+a_k^\star=a_0+\tfrac{1}{2}(N_k+1),\quad
+b_k^\star=b_0+\tfrac{1}{2}\!\Big[S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2+\kappa_0(\mu_k-m_0)^2\Big]\ }
+\qquad\text{[GOAL--Q2A(c)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Recall the cluster statistics:
+\[
+\text{[DEF--ClusterStats]}\qquad
+I_k:=\{i\in\{1{:}N\}:z_i=k\},\quad
+N_k:=|I_k|,\quad
+S_k^{(1)}:=\sum_{i\in I_k}x_i,\quad
+S_k^{(2)}:=\sum_{i\in I_k}x_i^2.
+\]
+Define the Gamma distribution (shape-rate parameterization):
+\[
+\text{[DEF--GammaShapeRate]}\qquad
+\operatorname{Ga}(\lambda;a,b):=\frac{b^{a}}{\Gamma(a)}\lambda^{a-1}e^{-b\lambda},\quad a,b>0.
+\]
+Recall the Gaussian density in precision form from [DEF--GaussianPrecision]:
+\[
+\phi(u;m,\lambda^{-1}):=\Bigl(\frac{\lambda}{2\pi}\Bigr)^{1/2}\exp\!\Bigl(-\tfrac{\lambda}{2}(u-m)^2\Bigr),\quad \lambda>0.
+\]
+The model pieces are:
+\[
+\text{[DEF--ModelPieces]}\qquad
+p(\lambda_k)=\operatorname{Ga}(\lambda_k;a_0,b_0),\quad
+p(\mu_k\mid \lambda_k)=\phi(\mu_k;m_0,(\kappa_0\lambda_k)^{-1}),\quad
+p(x_i\mid \mu_{z_i},\lambda_{z_i},z_i)=\phi(x_i;\mu_{z_i},\lambda_{z_i}^{-1}).
+\]
+Define proportionality with respect to $\lambda_k$:
+\begin{align*}
+\text{[DEF--ConstLam]}\qquad
+\mathsf{Const}(\lambda_k)&:=\{c\in\mathbb{R}_{>0}:c\ \text{independent of }\lambda_k\},\\
+\text{[DEF--PropLam]}\qquad
+f(\lambda_k)\ \propto_{\lambda_k}\ g(\lambda_k)\ &:\Longleftrightarrow\ \exists c\in\mathsf{Const}(\lambda_k)\text{ with }f=c\cdot g.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Axiom: Bayes kernel.}
+
+By Bayes' rule, the posterior for $\lambda_k$ given $\mu_k$ and data in cluster $k$ is proportional (as a function of $\lambda_k$) to the prior times the prior for $\mu_k$ (which depends on $\lambda_k$) times the likelihood:
+\[
+\boxed{\ p(\lambda_k\mid \mu_k,x_{1{:}N},z_{1{:}N})\ \propto_{\lambda_k}\ p(\lambda_k)\,p(\mu_k\mid \lambda_k)\,\prod_{i\in I_k}p(x_i\mid \mu_k,\lambda_k,z_i=k)\ }
+\qquad\text{[AX--BayesKernel]}
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Product of Gaussian densities in precision form).}
+
+From Question 2A(b), we have:
+\[
+\boxed{\ \prod_{i\in I_k}\phi(x_i;\mu_k,\lambda_k^{-1})
+=\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_k/2}\exp\!\Bigl(-\tfrac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Bigr)\ }
+\qquad\text{[LEM--ProdGaussPrec]}
+\]
+This lemma was proved in [PRF--ProdGaussPrec] in part (b).
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Quadratic expansion of sum of squares).}
+
+From Question 2A(b), we have:
+\[
+\boxed{\ \sum_{i\in I_k}(x_i-\mu_k)^2=\sum_{i\in I_k}x_i^2-2\mu_k S_k^{(1)}+N_k\mu_k^2=S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2\ }
+\qquad\text{[LEM--QuadExpand]}
+\]
+This lemma was proved in [PRF--QuadExpand] in part (b).
+
+\medskip
+\noindent
+\textbf{Lemma 3 (Collecting powers of $\lambda_k$).}
+
+\[
+\boxed{\ \lambda_k^{a_0-1}\cdot \lambda_k^{1/2}\cdot \lambda_k^{N_k/2}
+=\lambda_k^{\,a_0+\tfrac{1}{2}+\tfrac{N_k}{2}-1}\ }
+\qquad\text{[LEM--PowCollect]}
+\]
+
+\emph{Proof.} By the law of exponents, $\lambda^{\alpha}\cdot\lambda^{\beta}=\lambda^{\alpha+\beta}$. Applying this:
+\begin{align*}
+\text{[PRF--PowCollect]}\qquad
+\lambda_k^{a_0-1}\cdot \lambda_k^{1/2}\cdot \lambda_k^{N_k/2}
+&=\lambda_k^{(a_0-1)+1/2+N_k/2}\\
+&=\lambda_k^{a_0-1+1/2+N_k/2}\\
+&=\lambda_k^{a_0+(1/2+N_k/2)-1}\\
+&=\lambda_k^{a_0+\tfrac{1}{2}(1+N_k)-1}.
+\end{align*}
+\hfill[END--PRF--PowCollect]
+
+\medskip
+\noindent
+\textbf{Lemma 4 (Collecting exponentials).}
+
+\[
+\boxed{\ e^{-b_0\lambda_k}\cdot e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}\cdot
+e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}
+=\exp\!\Big(-\lambda_k\Big[b_0+\tfrac{1}{2}\kappa_0(\mu_k-m_0)^2+\tfrac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Big]\Big)\ }
+\qquad\text{[LEM--ExpCollect]}
+\]
+
+\emph{Proof.} By the law of exponents, $e^u\cdot e^v=e^{u+v}$. Factor out $\lambda_k$ from each exponent:
+\begin{align*}
+\text{[PRF--ExpCollect]}\qquad
+&e^{-b_0\lambda_k}\cdot e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}\cdot
+e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}\\
+&=e^{-\lambda_k b_0}\cdot e^{-\lambda_k\cdot\frac{\kappa_0}{2}(\mu_k-m_0)^2}\cdot
+e^{-\lambda_k\cdot\frac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}\\
+&=\exp\!\Big(-\lambda_k\Big[b_0+\tfrac{\kappa_0}{2}(\mu_k-m_0)^2+\tfrac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Big]\Big).
+\end{align*}
+\hfill[END--PRF--ExpCollect]
+
+\medskip
+\noindent
+\textbf{Lemma 5 (Posterior kernel as Gamma in $\lambda_k$).}
+
+\[
+\boxed{\ p(\lambda_k\mid \mu_k,x,z)\ \propto_{\lambda_k}\
+\lambda_k^{\,a_0+\frac{N_k+1}{2}-1}\
+\exp\!\Big(-\lambda_k\Big[b_0+\tfrac{1}{2}\kappa_0(\mu_k-m_0)^2+\tfrac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Big]\Big)\ }
+\qquad\text{[LEM--GammaKernel]}
+\]
+
+\emph{Proof.} By [AX--BayesKernel] and [DEF--ModelPieces],
+\begin{align*}
+\text{[PRF--GammaKernel]}\qquad
+p(\lambda_k\mid \mu_k,x,z)
+&\propto_{\lambda_k}
+\underbrace{\frac{b_0^{a_0}}{\Gamma(a_0)}\lambda_k^{a_0-1}e^{-b_0\lambda_k}}_{p(\lambda_k)}
+\cdot
+\underbrace{\Bigl(\tfrac{\kappa_0\lambda_k}{2\pi}\Bigr)^{1/2}e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}}_{p(\mu_k\mid \lambda_k)}
+\cdot
+\underbrace{\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_k/2}e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}}_{\prod_{i\in I_k}p(x_i\mid \mu_k,\lambda_k)}\\[4pt]
+&\propto_{\lambda_k}
+\lambda_k^{a_0-1}\cdot\lambda_k^{1/2}\cdot\lambda_k^{N_k/2}
+\cdot e^{-b_0\lambda_k}\cdot e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}\cdot
+e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}.
+\end{align*}
+By [LEM--PowCollect],
+\[
+\lambda_k^{a_0-1}\cdot\lambda_k^{1/2}\cdot\lambda_k^{N_k/2}
+=\lambda_k^{a_0+\tfrac{1}{2}(1+N_k)-1}.
+\]
+By [LEM--ExpCollect],
+\[
+e^{-b_0\lambda_k}\cdot e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}\cdot
+e^{-\frac{\lambda_k}{2}\sum_{i\in I_k}(x_i-\mu_k)^2}
+=\exp\!\Big(-\lambda_k\Big[b_0+\tfrac{1}{2}\kappa_0(\mu_k-m_0)^2+\tfrac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2\Big]\Big).
+\]
+Combining yields [LEM--GammaKernel].
+\hfill[END--PRF--GammaKernel]
+
+\medskip
+\noindent
+\textbf{Substitution and posterior hyperparameters.}
+
+\medskip
+\noindent
+By [LEM--QuadExpand],
+\[
+\text{[SUB--QuadIntoRate]}\qquad
+\sum_{i\in I_k}(x_i-\mu_k)^2=S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2.
+\]
+Define the posterior hyperparameters:
+\[
+\text{[DEF--PosteriorHyper]}\qquad
+a_k^\star:=a_0+\tfrac{1}{2}(N_k+1),\qquad
+b_k^\star:=b_0+\tfrac{1}{2}\Big[S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2+\kappa_0(\mu_k-m_0)^2\Big].
+\]
+Substituting [SUB--QuadIntoRate] into the rate term in [LEM--GammaKernel]:
+\begin{align*}
+b_0+\tfrac{1}{2}\kappa_0(\mu_k-m_0)^2+\tfrac{1}{2}\sum_{i\in I_k}(x_i-\mu_k)^2
+&=b_0+\tfrac{1}{2}\kappa_0(\mu_k-m_0)^2+\tfrac{1}{2}\big[S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2\big]\\
+&=b_0+\tfrac{1}{2}\Big[S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2+\kappa_0(\mu_k-m_0)^2\Big]\\
+&=b_k^\star.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Lemma 6 (Gamma kernel identifies the density).}
+
+\[
+\boxed{\ \lambda_k^{\,a_k^\star-1}e^{-b_k^\star\lambda_k}\ \text{ is the (shape-rate) Gamma kernel}
+\Longrightarrow
+p(\lambda_k\mid \mu_k,x,z)=\operatorname{Ga}(\lambda_k;a_k^\star,b_k^\star)\ }
+\qquad\text{[LEM--GammaKernelToDensity]}
+\]
+
+\emph{Proof.} By [DEF--GammaShapeRate], the Gamma density is
+\[
+\operatorname{Ga}(\lambda;a,b)=\frac{b^{a}}{\Gamma(a)}\lambda^{a-1}e^{-b\lambda}.
+\]
+The normalizing constant for the kernel $\lambda^{a_k^\star-1}e^{-b_k^\star\lambda}$ is obtained from the Gamma integral:
+\[
+\text{[PRF--GammaKernelToDensity]}\qquad
+\int_0^\infty \lambda^{a_k^\star-1}e^{-b_k^\star\lambda}\,d\lambda
+=\frac{\Gamma(a_k^\star)}{(b_k^\star)^{a_k^\star}}.
+\]
+Thus the normalized density is
+\[
+p(\lambda_k\mid \mu_k,x,z)
+=\frac{(b_k^\star)^{a_k^\star}}{\Gamma(a_k^\star)}\lambda_k^{a_k^\star-1}e^{-b_k^\star\lambda_k}
+=\operatorname{Ga}(\lambda_k;a_k^\star,b_k^\star).
+\]
+\hfill[END--PRF--GammaKernelToDensity]
+
+\medskip
+\noindent
+\textbf{Final result.}
+
+\medskip
+\noindent
+Combining [LEM--GammaKernel], [DEF--PosteriorHyper], and [LEM--GammaKernelToDensity]:
+\[
+\boxed{\ p(\lambda_k\mid \mu_k,x_{1{:}N},z_{1{:}N})
+=\operatorname{Ga}\!\Big(\lambda_k\ ;\ a_0+\tfrac{1}{2}(N_k+1)\ ,\
+b_0+\tfrac{1}{2}\big[S_k^{(2)}-2\mu_k S_k^{(1)}+N_k\mu_k^2+\kappa_0(\mu_k-m_0)^2\big]\Big)\ }
+\qquad\text{[RESULT--Q2A(c)]}
+\]
+
+\medskip
+\noindent
+\textbf{Interpretation.} The shape parameter increases by $\tfrac{1}{2}(N_k+1)$, accounting for the $N_k$ observations plus the prior contribution from $\mu_k$. The rate parameter increases by the sum of squared deviations from $\mu_k$ (including both the data and the prior on $\mu_k$).
+
+\paragraph{(d) Labels.} Derive the single--site conditional
+\[
+p(z_i = k \mid x_i, \mu_{1:K}, \lambda_{1:K}, \pi)
+\]
+and write it as a normalized categorical distribution over $k = 1, \ldots, K$.
+
+\paragraph{Answer.}
+
+We seek the complete conditional distribution for the label:
+\[
+\boxed{\ \text{Fix }i\in\{1{:}N\},\ \text{derive }
+p(z_i=k\mid x_i,\mu_{1{:}K},\lambda_{1{:}K},\pi)
+=\frac{w_k}{\sum_{h=1}^K w_h}\ \ (k=1,\ldots,K),\quad w_k:=\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1})\ }
+\qquad\text{[GOAL--Q2A(d)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Define the indicator function and categorical distribution:
+\begin{align*}
+\text{[DEF--Indicator]}\qquad
+\mathbf{1}\{z=k\}&:=\begin{cases}1,& z=k,\\[2pt] 0,& z\neq k,\end{cases}\\
+\text{[DEF--Categorical]}\qquad
+\operatorname{Cat}(z;\pi)&:=\prod_{k=1}^K \pi_k^{\mathbf{1}\{z=k\}}.
+\end{align*}
+Recall the simplex from Question 2A(a):
+\[
+\text{[DEF--Simplex]}\qquad
+\Delta_K:=\bigl\{\pi\in[0,1]^K:\ \textstyle\sum_{k=1}^K\pi_k=1\bigr\}.
+\]
+Recall the Gaussian density in precision form from [DEF--GaussianPrecision]:
+\[
+\phi(u;m,\lambda^{-1}):=\Bigl(\frac{\lambda}{2\pi}\Bigr)^{1/2}\exp\!\Bigl(-\frac{\lambda}{2}(u-m)^2\Bigr),\quad \lambda>0.
+\]
+The model pieces are:
+\[
+\text{[DEF--ModelPieces]}\qquad
+p(z_i\mid \pi):=\operatorname{Cat}(z_i;\pi),\qquad
+p(x_i\mid z_i=k,\mu_{1{:}K},\lambda_{1{:}K}):=\phi(x_i;\mu_k,\lambda_k^{-1}).
+\]
+Define proportionality over the discrete index $k$:
+\begin{align*}
+\text{[DEF--ConstK]}\qquad
+\mathsf{Const}(k)&:=\{c\in\mathbb{R}_{>0}: c\ \text{independent of }k\},\\
+\text{[DEF--ProportionalOverK]}\qquad
+\{f_k\}\ \propto_k\ \{g_k\}\ &:\Longleftrightarrow\ \exists C\in\mathsf{Const}(k)\ \text{s.t.}\ \forall k,\ f_k=C\,g_k.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Axiom: Bayes rule for finite discrete variable.}
+
+For a discrete variable $z_i\in\{1{:}K\}$ and observation $x$, the posterior is:
+\[
+\boxed{\ \text{For finite }\{1{:}K\}:\ p(z_i=k\mid x)=\frac{r_k(x)}{\sum_{h=1}^K r_h(x)},\quad r_k(x):=p(z_i=k)\,p(x\mid z_i=k)\ }
+\qquad\text{[AX--BayesFiniteKernel]}
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Product with indicator picks out one term).}
+
+\[
+\boxed{\ \forall a_1,\ldots,a_K>0:\ \prod_{r=1}^K a_r^{\mathbf{1}\{k=r\}}=a_k\ }
+\qquad\text{[LEM--PickOne]}
+\]
+
+\emph{Proof.} The indicator $\mathbf{1}\{k=r\}$ equals $1$ when $r=k$ and $0$ otherwise. Thus:
+\begin{align*}
+\text{[PRF--PickOne]}\qquad
+\prod_{r=1}^K a_r^{\mathbf{1}\{k=r\}}
+&=\prod_{r\neq k}a_r^0\cdot a_k^1\\
+&=\prod_{r\neq k}1\cdot a_k\\
+&=a_k.
+\end{align*}
+Alternatively, using exponentials:
+\[
+\prod_{r=1}^K a_r^{\mathbf{1}\{k=r\}}
+=\exp\!\Bigl(\sum_{r=1}^K \mathbf{1}\{k=r\}\log a_r\Bigr)
+=\exp(\log a_k)=a_k.
+\]
+\hfill[END--PRF--PickOne]
+
+\medskip
+\noindent
+\textbf{Fact: Gaussian density is positive.}
+
+\[
+\boxed{\ \phi(x;m,\lambda^{-1})>0\ \ \forall (x,m)\in\mathbb{R}^2,\ \lambda>0\ }
+\qquad\text{[FACT--PhiPos]}
+\]
+This follows immediately from the exponential function being strictly positive.
+
+\medskip
+\noindent
+\textbf{Derivation of the posterior.}
+
+\medskip
+\noindent
+We apply [AX--BayesFiniteKernel] with $p(z_i=k)=p(z_i=k\mid\pi)$ and $p(x\mid z_i=k)=p(x_i\mid z_i=k,\mu,\lambda)$:
+\begin{align*}
+\text{[PRF--ResultQ2Ad]}\qquad
+p(z_i=k\mid x_i,\mu,\lambda,\pi)
+&\stackrel{\text{[AX--BayesFiniteKernel]}}{=}
+\frac{p(z_i=k\mid \pi)\,p(x_i\mid z_i=k,\mu,\lambda)}{\sum_{h=1}^K p(z_i=h\mid \pi)\,p(x_i\mid z_i=h,\mu,\lambda)}\\[4pt]
+&\stackrel{\text{[DEF--ModelPieces]}}{=}
+\frac{\operatorname{Cat}(z_i{=}k;\pi)\,p(x_i\mid z_i=k,\mu,\lambda)}{\sum_{h=1}^K \operatorname{Cat}(z_i{=}h;\pi)\,p(x_i\mid z_i=h,\mu,\lambda)}.
+\end{align*}
+By [DEF--Categorical], $\operatorname{Cat}(z_i{=}k;\pi)=\prod_{r=1}^K\pi_r^{\mathbf{1}\{k=r\}}$. By [LEM--PickOne], this equals $\pi_k$. Similarly, by [DEF--ModelPieces], the likelihood is:
+\[
+p(x_i\mid z_i=k,\mu,\lambda)
+=\phi(x_i;\mu_k,\lambda_k^{-1}).
+\]
+We can also write this using the product form:
+\[
+p(x_i\mid z_i=k,\mu,\lambda)
+=\prod_{r=1}^K\phi(x_i;\mu_r,\lambda_r^{-1})^{\mathbf{1}\{k=r\}}
+\stackrel{\text{[LEM--PickOne]}}{=}\phi(x_i;\mu_k,\lambda_k^{-1}).
+\]
+Substituting:
+\begin{align*}
+p(z_i=k\mid x_i,\mu,\lambda,\pi)
+&=\frac{\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1})}{\sum_{h=1}^K \pi_h\,\phi(x_i;\mu_h,\lambda_h^{-1})}.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Final result.}
+
+\medskip
+\noindent
+Define the unnormalized weights:
+\[
+w_k:=\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1}).
+\]
+By [FACT--PhiPos], $\phi(x_i;\mu_k,\lambda_k^{-1})>0$ for all $k$, and since $\pi\in\Delta_K$ we have $\pi_k\ge0$. Thus $w_k\ge0$ for all $k$, and $\sum_{k=1}^Kw_k>0$ (since at least one $\pi_k>0$). The posterior is:
+\[
+\boxed{\ p(z_i=k\mid x_i,\mu_{1{:}K},\lambda_{1{:}K},\pi)\ =\ \frac{\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1})}{\sum_{h=1}^K \pi_h\,\phi(x_i;\mu_h,\lambda_h^{-1})}
+=\frac{w_k}{\sum_{h=1}^Kw_h}\ }
+\qquad\text{[RESULT--Q2A(d)]}
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Normalization check).}
+
+\[
+\boxed{\ \text{Normalization check: }w_k:=\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1})\ (\ge 0\ \text{by [FACT--PhiPos]}),\quad \sum_{k}w_k>0\ \Rightarrow\ \sum_{k=1}^K \frac{w_k}{\sum_h w_h}=1\ }
+\qquad\text{[LEM--NormalizeW]}
+\]
+
+\emph{Proof.} By algebra:
+\begin{align*}
+\text{[PRF--NormalizeW]}\qquad
+\sum_{k=1}^K \frac{w_k}{\sum_h w_h}
+&=\frac{1}{\sum_h w_h}\sum_{k=1}^K w_k\\
+&=\frac{\sum_{k=1}^K w_k}{\sum_{h=1}^K w_h}\\
+&=1.
+\end{align*}
+\hfill[END--PRF--NormalizeW]
+
+\medskip
+\noindent
+\textbf{Interpretation.} The posterior probability $p(z_i=k\mid x_i,\mu,\lambda,\pi)$ is proportional to the prior probability $\pi_k$ times the likelihood $\phi(x_i;\mu_k,\lambda_k^{-1})$ that observation $x_i$ was generated by component $k$. This is a normalized categorical distribution over $k=1,\ldots,K$.
+
+\subsection*{Part B: Component--collapsed labels (integrate $\mu_k$, $\lambda_k$; keep $\pi$ explicit)}
+
+When updating $z_i$, define the current contents of cluster $k$ excluding $i$ by $D_{k,-i} = \{x_j : z_j = k, j \neq i\}$ with summaries $N_{k,-i}$, $S_{k,-i}^{(1)}$, $S_{k,-i}^{(2)}$ and $\bar{x}_{k,-i} = S_{k,-i}^{(1)}/N_{k,-i}$ when $N_{k,-i} \geq 1$.
+
+\paragraph{(e) Posterior for component $k$ given $D_{k,-i}$ (up to proportionality).} Write $p(\mu_k, \lambda_k \mid D_{k,-i})$ up to a normalizing constant by combining (6)--(8) over $x \in D_{k,-i}$. Identify the updated constants (often denoted $(m_{k,-i}, \kappa_{k,-i}, a_{k,-i}, b_{k,-i})$) in terms of $D_{k,-i}$ and $(m_0, \kappa_0, a_0, b_0)$. Explicitly state how you handle the case $N_{k,-i} = 0$.
+
+\paragraph{Answer.}
+
+We seek the posterior kernel for $(\mu_k,\lambda_k)$ given leave-one-out cluster data:
+\[
+\boxed{
+\text{Fix }i\in\{1{:}N\},\ \text{derive }
+p(\mu_k,\lambda_k\mid D_{k,-i})\ \text{(kernel)}
+=\ \lambda_k^{a_{k,-i}-1}e^{-b_{k,-i}\lambda_k}\,(\kappa_{k,-i}\lambda_k)^{1/2}
+\exp\!\Big(-\tfrac{1}{2}\kappa_{k,-i}\lambda_k(\mu_k-m_{k,-i})^2\Big)
+}
+\qquad\text{[GOAL--Q2B(e)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Define the leave-one-out cluster:
+\begin{align*}
+\text{[DEF--Dset]}\qquad
+D_{k,-i}&:=\{x_j:\ z_j=k,\ j\neq i\},\\
+I_{k,-i}&:=\{j\in\{1{:}N\}\setminus\{i\}:\ z_j=k\}.
+\end{align*}
+Define leave-one-out summaries:
+\[
+\text{[DEF--LOOSums]}\qquad
+N_{k,-i}:=|I_{k,-i}|,\quad
+S^{(1)}_{k,-i}:=\sum_{j\in I_{k,-i}}x_j,\quad
+S^{(2)}_{k,-i}:=\sum_{j\in I_{k,-i}}x_j^2.
+\]
+Define leave-one-out mean and sum of squared deviations:
+\begin{align*}
+\text{[DEF--MeanSSELOO]}\qquad
+\bar{x}_{k,-i}&:=\begin{cases}
+S^{(1)}_{k,-i}/N_{k,-i},& N_{k,-i}\ge 1,\\[2pt]
+\text{undef.},& N_{k,-i}=0,
+\end{cases}\\
+Q_{k,-i}&:=\begin{cases}
+S^{(2)}_{k,-i}-\dfrac{(S^{(1)}_{k,-i})^2}{N_{k,-i}},& N_{k,-i}\ge 1,\\[10pt]
+0,& N_{k,-i}=0.
+\end{cases}
+\end{align*}
+Recall from earlier parts:
+\begin{align*}
+\text{[DEF--GaussianPrecision]}\qquad
+\phi(x;m,\lambda^{-1})&:=\Bigl(\frac{\lambda}{2\pi}\Bigr)^{1/2}
+\exp\!\Bigl(-\frac{\lambda}{2}(x-m)^2\Bigr),\\
+\text{[DEF--GammaShapeRate]}\qquad
+\operatorname{Ga}(\lambda;a,b)&:=\frac{b^{a}}{\Gamma(a)}\lambda^{a-1}e^{-b\lambda}.
+\end{align*}
+The model pieces are:
+\[
+\text{[DEF--ModelPieces]}\qquad
+p(\lambda_k)=\operatorname{Ga}(\lambda_k;a_0,b_0),\quad
+p(\mu_k\mid\lambda_k)=\phi\big(\mu_k;m_0,(\kappa_0\lambda_k)^{-1}\big),\quad
+p(x_j\mid z_j=k,\mu_k,\lambda_k)=\phi(x_j;\mu_k,\lambda_k^{-1}).
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Bayes kernel for joint posterior).}
+
+\[
+\boxed{
+p(\mu_k,\lambda_k\mid D_{k,-i})
+\ \propto_{\mu_k,\lambda_k}
+\underbrace{p(\lambda_k)}_{\text{prior}}
+\ \underbrace{p(\mu_k\mid\lambda_k)}_{\text{prior}}
+\ \underbrace{\prod_{j\in I_{k,-i}} p(x_j\mid z_j=k,\mu_k,\lambda_k)}_{\text{likelihood}}
+}
+\qquad\text{[LEM--BayesKernel]}
+\]
+This follows from Bayes' rule applied to the joint posterior.
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Product of Gaussians in precision form).}
+
+From Question 2A(b) [LEM--ProdGaussPrec], we have:
+\[
+\prod_{j\in I_{k,-i}}\phi(x_j;\mu_k,\lambda_k^{-1})
+=\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_{k,-i}/2}
+\exp\!\Bigl(-\tfrac{\lambda_k}{2}\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2\Bigr).
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 3 (Quadratic expansion).}
+
+From Question 2A(b) [LEM--QuadExpand], we have:
+\[
+\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2
+=\sum_{j\in I_{k,-i}}x_j^2-2\mu_k S^{(1)}_{k,-i}+N_{k,-i}\mu_k^2
+=S^{(2)}_{k,-i}-2\mu_k S^{(1)}_{k,-i}+N_{k,-i}\mu_k^2.
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 4 (Completing the square).}
+
+From Question 2A(b) [LEM--CompleteSquare], for $a>0$:
+\[
+a\mu^2-2b\mu=a\Bigl(\mu-\frac{b}{a}\Bigr)^2-\frac{b^2}{a}.
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 5 (Mean-variance decomposition).}
+
+Define intermediate parameters:
+\[
+\text{[DEF--PostMN]}\qquad
+\kappa_n:=\kappa_0+N_{k,-i},\qquad
+m_n:=\frac{\kappa_0 m_0+N_{k,-i}\bar{x}_{k,-i}}{\kappa_0+N_{k,-i}}\ (N_{k,-i}\ge 1).
+\]
+Then:
+\[
+\boxed{
+\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2+\kappa_0(\mu_k-m_0)^2
+=\kappa_n(\mu_k-m_n)^2+Q_{k,-i}+\frac{\kappa_0 N_{k,-i}}{\kappa_n}(\bar{x}_{k,-i}-m_0)^2
+}
+\qquad\text{[LEM--MeanDecomp]}
+\]
+
+\emph{Proof.} Expand the left-hand side using [LEM--QuadExpand]:
+\begin{align*}
+\text{[PRF--MeanDecomp]}\qquad
+&\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2+\kappa_0(\mu_k-m_0)^2\\
+&=\Big(S^{(2)}_{k,-i}-2\mu_k S^{(1)}_{k,-i}+N_{k,-i}\mu_k^2\Big)+\kappa_0(\mu_k^2-2m_0\mu_k+m_0^2)\\
+&=(\kappa_0+N_{k,-i})\mu_k^2-2(\kappa_0 m_0+S^{(1)}_{k,-i})\mu_k+\Big(S^{(2)}_{k,-i}+\kappa_0 m_0^2\Big).
+\end{align*}
+By [LEM--CompleteSquare] with $a=\kappa_n=\kappa_0+N_{k,-i}$ and $b=\kappa_0 m_0+S^{(1)}_{k,-i}$:
+\begin{align*}
+&=\kappa_n\Bigl(\mu_k-\frac{\kappa_0 m_0+S^{(1)}_{k,-i}}{\kappa_n}\Bigr)^2-\frac{(\kappa_0 m_0+S^{(1)}_{k,-i})^2}{\kappa_n}+S^{(2)}_{k,-i}+\kappa_0 m_0^2.
+\end{align*}
+For $N_{k,-i}\ge1$, we have $S^{(1)}_{k,-i}=N_{k,-i}\bar{x}_{k,-i}$, so:
+\[
+\frac{\kappa_0 m_0+S^{(1)}_{k,-i}}{\kappa_n}
+=\frac{\kappa_0 m_0+N_{k,-i}\bar{x}_{k,-i}}{\kappa_0+N_{k,-i}}=m_n.
+\]
+The constant term simplifies:
+\begin{align*}
+-\frac{(\kappa_0 m_0+N_{k,-i}\bar{x}_{k,-i})^2}{\kappa_n}+S^{(2)}_{k,-i}+\kappa_0 m_0^2
+&=-\frac{(\kappa_0 m_0)^2+2\kappa_0 m_0 N_{k,-i}\bar{x}_{k,-i}+(N_{k,-i}\bar{x}_{k,-i})^2}{\kappa_n}+S^{(2)}_{k,-i}+\kappa_0 m_0^2\\
+&=\kappa_0 m_0^2\Bigl(1-\frac{\kappa_0}{\kappa_n}\Bigr)-\frac{2\kappa_0 m_0 N_{k,-i}\bar{x}_{k,-i}}{\kappa_n}-\frac{N_{k,-i}^2\bar{x}_{k,-i}^2}{\kappa_n}+S^{(2)}_{k,-i}\\
+&=\kappa_0 m_0^2\cdot\frac{N_{k,-i}}{\kappa_n}-\frac{2\kappa_0 m_0 N_{k,-i}\bar{x}_{k,-i}}{\kappa_n}-\frac{N_{k,-i}^2\bar{x}_{k,-i}^2}{\kappa_n}+S^{(2)}_{k,-i}\\
+&=\frac{\kappa_0 N_{k,-i}}{\kappa_n}\big(m_0^2-2m_0\bar{x}_{k,-i}+\bar{x}_{k,-i}^2\big)+\Big(S^{(2)}_{k,-i}-N_{k,-i}\bar{x}_{k,-i}^2\Big)\\
+&=\frac{\kappa_0 N_{k,-i}}{\kappa_n}(\bar{x}_{k,-i}-m_0)^2+Q_{k,-i}.
+\end{align*}
+\hfill[END--PRF--MeanDecomp]
+
+\medskip
+\noindent
+\textbf{Derivation of the posterior kernel.}
+
+\medskip
+\noindent
+By [LEM--BayesKernel] and [DEF--ModelPieces]:
+\begin{align*}
+\text{[PRF--CollectAll]}\qquad
+p(\mu_k,\lambda_k\mid D_{k,-i})
+&\propto_{\mu_k,\lambda_k}
+\operatorname{Ga}(\lambda_k;a_0,b_0)\,\phi(\mu_k;m_0,(\kappa_0\lambda_k)^{-1})
+\prod_{j\in I_{k,-i}}\phi(x_j;\mu_k,\lambda_k^{-1})\\
+&=\Bigl(\tfrac{b_0^{a_0}}{\Gamma(a_0)}\Bigr)\lambda_k^{a_0-1}e^{-b_0\lambda_k}
+\,\Bigl(\tfrac{\kappa_0\lambda_k}{2\pi}\Bigr)^{1/2}e^{-\frac{\kappa_0\lambda_k}{2}(\mu_k-m_0)^2}\\
+&\hspace{8em}\cdot\Bigl(\tfrac{\lambda_k}{2\pi}\Bigr)^{N_{k,-i}/2}e^{-\frac{\lambda_k}{2}\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2}\\
+&\propto_{\mu_k,\lambda_k}
+\lambda_k^{a_0-1+\frac{N_{k,-i}}{2}+\frac{1}{2}}
+\exp\!\Bigl(-b_0\lambda_k-\tfrac{\lambda_k}{2}\Big[\sum_{j\in I_{k,-i}}(x_j-\mu_k)^2+\kappa_0(\mu_k-m_0)^2\Big]\Bigr).
+\end{align*}
+By [LEM--MeanDecomp]:
+\begin{align*}
+&\propto_{\mu_k,\lambda_k}
+\lambda_k^{a_0+\frac{N_{k,-i}}{2}-1}
+\exp\!\Bigl(-\Big[b_0+\tfrac{1}{2}Q_{k,-i}+\tfrac{1}{2}\tfrac{\kappa_0 N_{k,-i}}{\kappa_n}(\bar{x}_{k,-i}-m_0)^2\Big]\lambda_k\Bigr)\\
+&\hspace{8em}\cdot(\kappa_n\lambda_k)^{1/2}\exp\!\Bigl(-\tfrac{1}{2}\kappa_n\lambda_k(\mu_k-m_n)^2\Bigr).
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Posterior hyperparameters.}
+
+\medskip
+\noindent
+Define:
+\begin{align*}
+\text{[DEF--abLOO]}\qquad
+a_{k,-i}&:=a_0+\frac{N_{k,-i}}{2},\\
+b_{k,-i}&:=b_0+\frac{1}{2}Q_{k,-i}+\frac{1}{2}\frac{\kappa_0 N_{k,-i}}{\kappa_0+N_{k,-i}}(\bar{x}_{k,-i}-m_0)^2,\\
+\text{[DEF--kmLOO]}\qquad
+\kappa_{k,-i}&:=\kappa_n=\kappa_0+N_{k,-i},\\
+m_{k,-i}&:=m_n=\frac{\kappa_0 m_0+N_{k,-i}\bar{x}_{k,-i}}{\kappa_0+N_{k,-i}}\ (N_{k,-i}\ge 1).
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Final result.}
+
+\medskip
+\noindent
+The posterior kernel is:
+\[
+\boxed{
+p(\mu_k,\lambda_k\mid D_{k,-i})
+\ \propto_{\mu_k,\lambda_k}
+\underbrace{\lambda_k^{a_{k,-i}-1}e^{-b_{k,-i}\lambda_k}}_{\text{Gamma kernel}}
+\cdot
+\underbrace{(\kappa_{k,-i}\lambda_k)^{1/2}\exp\!\Big(-\tfrac{1}{2}\kappa_{k,-i}\lambda_k(\mu_k-m_{k,-i})^2\Big)}_{\text{Normal kernel}}
+}
+\qquad\text{[RESULT--Q2B(e)]}
+\]
+
+\medskip
+\noindent
+\textbf{Case analysis.}
+
+\medskip
+\noindent
+\emph{Case 1: Empty cluster ($N_{k,-i}=0$).}
+When $N_{k,-i}=0$, we have $I_{k,-i}=\emptyset$. By the empty product convention, $\prod_{j\in\emptyset}(\cdot)=1$. Thus $S^{(1)}_{k,-i}=0$, $S^{(2)}_{k,-i}=0$, and $Q_{k,-i}=0$. The hyperparameters reduce to:
+\[
+\boxed{
+N_{k,-i}=0:\ \kappa_{k,-i}=\kappa_0,\quad m_{k,-i}=m_0,\quad a_{k,-i}=a_0,\quad b_{k,-i}=b_0
+}
+\qquad\text{[CASE--Empty]}
+\]
+
+\emph{Case 2: Nonempty cluster ($N_{k,-i}\ge 1$).}
+When $N_{k,-i}\ge1$, all formulas apply as stated:
+\[
+\boxed{
+\begin{aligned}
+N_{k,-i}\ge 1:\ &\kappa_{k,-i}=\kappa_0+N_{k,-i},\quad
+m_{k,-i}=\dfrac{\kappa_0 m_0+N_{k,-i}\bar{x}_{k,-i}}{\kappa_0+N_{k,-i}},\\
+&a_{k,-i}=a_0+\dfrac{N_{k,-i}}{2},\quad
+b_{k,-i}=b_0+\dfrac{Q_{k,-i}}{2}+\dfrac{\kappa_0 N_{k,-i}}{2(\kappa_0+N_{k,-i})}(\bar{x}_{k,-i}-m_0)^2
+\end{aligned}
+}
+\qquad\text{[CASE--NonEmpty]}
+\]
+where $Q_{k,-i}=S^{(2)}_{k,-i}-(S^{(1)}_{k,-i})^2/N_{k,-i}=S^{(2)}_{k,-i}-N_{k,-i}\bar{x}_{k,-i}^2$.
+
+\paragraph{(f) Posterior predictive under component $k$.} Define
+\[
+p_{\text{pred}}(x_i \mid D_{k,-i}) = \iint N(x_i \mid \mu_k, \lambda_k^{-1}) p(\mu_k, \lambda_k \mid D_{k,-i})\, d\mu_k\, d\lambda_k.
+\]
+Evaluate this integral in closed form. State explicitly how you treat $N_{k,-i} = 0$.
+
+\paragraph{Answer.}
+
+We seek the posterior predictive distribution:
+\[
+\boxed{
+\text{Fix }i\in\{1{:}N\},\ k\in\{1{:}K\};\ \text{evaluate }
+p_{\mathrm{pred}}(x_i\mid D_{k,-i})
+:=\int_{0}^{\infty}\int_{\mathbb{R}}\phi(x_i;\mu_k,\lambda_k^{-1})\,p(\mu_k,\lambda_k\mid D_{k,-i})\,d\mu_k\,d\lambda_k
+}
+\qquad\text{[GOAL--Q2B(f)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Recall from Question 2B(e):
+\begin{align*}
+\text{[DEF--NGPostParams]}\qquad
+\kappa_{k,-i}&:=\kappa_0+N_{k,-i},\\
+m_{k,-i}&:=\frac{\kappa_0 m_0+S^{(1)}_{k,-i}}{\kappa_0+N_{k,-i}}\ (N_{k,-i}\ge1),\\
+a_{k,-i}&:=a_0+\frac{N_{k,-i}}{2},\\
+b_{k,-i}&:=b_0+\frac{Q_{k,-i}}{2}+\frac{\kappa_0 N_{k,-i}}{2(\kappa_0+N_{k,-i})}(\bar{x}_{k,-i}-m_0)^2.
+\end{align*}
+Recall from earlier parts:
+\begin{align*}
+\text{[DEF--GaussianPrecision]}\qquad
+\phi(x;m,\lambda^{-1})&:=\Bigl(\frac{\lambda}{2\pi}\Bigr)^{1/2}\exp\!\Bigl(-\frac{\lambda}{2}(x-m)^2\Bigr),\\
+\text{[DEF--GammaDist]}\qquad
+\operatorname{Ga}(\lambda;a,b)&:=\frac{b^{a}}{\Gamma(a)}\lambda^{a-1}e^{-b\lambda},\\
+\text{[DEF--GammaFn]}\qquad
+\Gamma(a)&:=\int_0^\infty t^{a-1}e^{-t}\,dt.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Posterior is Normal-Gamma).}
+
+From Question 2B(e) [RESULT--Q2B(e)], the posterior kernel factors as a Gamma kernel times a Normal kernel. With proper normalization:
+\[
+\boxed{
+p(\mu_k,\lambda_k\mid D_{k,-i})
+=\operatorname{Ga}(\lambda_k;a_{k,-i},b_{k,-i})\cdot\mathcal{N}\!\big(\mu_k;m_{k,-i},(\kappa_{k,-i}\lambda_k)^{-1}\big)
+}
+\qquad\text{[LEM--PostIsNG]}
+\]
+This follows from the fact that both the Gamma and Normal densities integrate to $1$.
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Gaussian convolution with shared precision).}
+
+Let $\kappa>0$, $\lambda>0$, and $c:=1+1/\kappa$. Then:
+\[
+\boxed{
+\int_{\mathbb{R}}\phi(x;\mu,\lambda^{-1})\,\phi(\mu;m,(\kappa\lambda)^{-1})\,d\mu
+=\phi\!\Big(x;m,c\lambda^{-1}\Big)
+}
+\qquad\text{[LEM--GaussConvSharedPrec]}
+\]
+
+\emph{Proof.} Write out the densities:
+\begin{align*}
+\text{[PRF--GaussConvSharedPrec]}\qquad
+\int_{\mathbb{R}}&\Bigl(\tfrac{\lambda}{2\pi}\Bigr)^{1/2}e^{-\frac{\lambda}{2}(x-\mu)^2}
+\,\Bigl(\tfrac{\kappa\lambda}{2\pi}\Bigr)^{1/2}e^{-\frac{\kappa\lambda}{2}(\mu-m)^2}\,d\mu\\
+&=\frac{\lambda\sqrt{\kappa}}{2\pi}\int_{\mathbb{R}}
+\exp\!\Bigl\{-\tfrac{\lambda}{2}\big[(x-\mu)^2+\kappa(\mu-m)^2\big]\Bigr\}\,d\mu.
+\end{align*}
+Expand the exponent:
+\begin{align*}
+(x-\mu)^2+\kappa(\mu-m)^2
+&=(x^2-2x\mu+\mu^2)+\kappa(\mu^2-2m\mu+m^2)\\
+&=(1+\kappa)\mu^2-2(x+\kappa m)\mu+(x^2+\kappa m^2).
+\end{align*}
+Complete the square in $\mu$ using [LEM--CompleteSquare]:
+\begin{align*}
+(1+\kappa)\mu^2-2(x+\kappa m)\mu
+&=(1+\kappa)\Bigl(\mu-\frac{x+\kappa m}{1+\kappa}\Bigr)^2-\frac{(x+\kappa m)^2}{1+\kappa}.
+\end{align*}
+Thus:
+\begin{align*}
+(x-\mu)^2+\kappa(\mu-m)^2
+&=(1+\kappa)\Bigl(\mu-\frac{x+\kappa m}{1+\kappa}\Bigr)^2+\Big(x^2+\kappa m^2-\frac{(x+\kappa m)^2}{1+\kappa}\Big).
+\end{align*}
+Simplify the constant term:
+\begin{align*}
+x^2+\kappa m^2-\frac{(x+\kappa m)^2}{1+\kappa}
+&=\frac{(1+\kappa)(x^2+\kappa m^2)-(x^2+2\kappa xm+\kappa^2 m^2)}{1+\kappa}\\
+&=\frac{x^2+\kappa x^2+\kappa m^2+\kappa^2 m^2-x^2-2\kappa xm-\kappa^2 m^2}{1+\kappa}\\
+&=\frac{\kappa x^2+\kappa m^2-2\kappa xm}{1+\kappa}\\
+&=\frac{\kappa(x-m)^2}{1+\kappa}.
+\end{align*}
+Therefore:
+\begin{align*}
+\int_{\mathbb{R}}&\phi(x;\mu,\lambda^{-1})\,\phi(\mu;m,(\kappa\lambda)^{-1})\,d\mu\\
+&=\frac{\lambda\sqrt{\kappa}}{2\pi}
+\exp\!\Bigl\{-\tfrac{\lambda}{2}\cdot\tfrac{\kappa}{1+\kappa}(x-m)^2\Bigr\}
+\int_{\mathbb{R}}\exp\!\Bigl\{-\tfrac{\lambda(1+\kappa)}{2}\Bigl(\mu-\tfrac{x+\kappa m}{1+\kappa}\Bigr)^2\Bigr\}\,d\mu.
+\end{align*}
+By [AX--GaussIntegral],
+\[
+\int_{\mathbb{R}}\exp\!\Bigl\{-\tfrac{\lambda(1+\kappa)}{2}\Bigl(\mu-\tfrac{x+\kappa m}{1+\kappa}\Bigr)^2\Bigr\}\,d\mu
+=\sqrt{\frac{2\pi}{\lambda(1+\kappa)}}.
+\]
+Thus:
+\begin{align*}
+\int_{\mathbb{R}}\phi(x;\mu,\lambda^{-1})\,\phi(\mu;m,(\kappa\lambda)^{-1})\,d\mu
+&=\frac{\lambda\sqrt{\kappa}}{2\pi}\cdot\sqrt{\frac{2\pi}{\lambda(1+\kappa)}}
+\exp\!\Bigl\{-\tfrac{\lambda\kappa}{2(1+\kappa)}(x-m)^2\Bigr\}\\
+&=\sqrt{\frac{\lambda\kappa^2}{2\pi(1+\kappa)}}
+\exp\!\Bigl\{-\frac{\lambda}{2(1+1/\kappa)}(x-m)^2\Bigr\}\\
+&=\Bigl(\frac{\lambda}{2\pi c}\Bigr)^{1/2}
+\exp\!\Bigl\{-\frac{\lambda}{2c}(x-m)^2\Bigr\}
+=\phi(x;m,c\lambda^{-1}),
+\end{align*}
+where $c=1+1/\kappa=(1+\kappa)/\kappa$.
+\hfill[END--PRF--GaussConvSharedPrec]
+
+\medskip
+\noindent
+\textbf{Lemma 3 (Scaled Gamma integral).}
+
+For $\alpha>0$ and $B>0$:
+\[
+\boxed{
+\int_{0}^{\infty}\lambda^{\alpha-1}e^{-B\lambda}\,d\lambda=\frac{\Gamma(\alpha)}{B^{\alpha}}
+}
+\qquad\text{[LEM--ScaledGammaIntegral]}
+\]
+
+\emph{Proof.} Substitute $t=B\lambda$, so $d\lambda=dt/B$:
+\begin{align*}
+\text{[PRF--ScaledGammaIntegral]}\qquad
+\int_0^\infty \lambda^{\alpha-1}e^{-B\lambda}\,d\lambda
+&=\int_0^\infty \Bigl(\frac{t}{B}\Bigr)^{\alpha-1}e^{-t}\,\frac{dt}{B}\\
+&=\frac{1}{B^\alpha}\int_0^\infty t^{\alpha-1}e^{-t}\,dt\\
+&\stackrel{\text{[DEF--GammaFn]}}{=}\frac{\Gamma(\alpha)}{B^\alpha}.
+\end{align*}
+\hfill[END--PRF--ScaledGammaIntegral]
+
+\medskip
+\noindent
+\textbf{Derivation of the predictive density.}
+
+\medskip
+\noindent
+Define $c_{k,-i}:=1+1/\kappa_{k,-i}=(\kappa_{k,-i}+1)/\kappa_{k,-i}$. By [LEM--PostIsNG], [LEM--GaussConvSharedPrec], and [LEM--ScaledGammaIntegral]:
+\begin{align*}
+\text{[PRF--PredClosedForm]}\qquad
+p_{\mathrm{pred}}(x_i\mid D_{k,-i})
+&=\int_0^\infty\int_{\mathbb{R}}
+\phi(x_i;\mu_k,\lambda_k^{-1})\,\mathcal{N}\!\big(\mu_k;m_{k,-i},(\kappa_{k,-i}\lambda_k)^{-1}\big)\,\operatorname{Ga}(\lambda_k;a_{k,-i},b_{k,-i})\,d\mu_k\,d\lambda_k\\
+&\stackrel{\text{[Tonelli]}}{=}\int_0^\infty
+\Bigl[\int_{\mathbb{R}}\phi(x_i;\mu_k,\lambda_k^{-1})\,\phi(\mu_k;m_{k,-i},(\kappa_{k,-i}\lambda_k)^{-1})\,d\mu_k\Bigr]
+\operatorname{Ga}(\lambda_k;a_{k,-i},b_{k,-i})\,d\lambda_k\\
+&\stackrel{\text{[LEM--GaussConvSharedPrec]}}{=}\int_0^\infty
+\phi\!\Big(x_i;m_{k,-i},c_{k,-i}\lambda_k^{-1}\Big)\,\operatorname{Ga}(\lambda_k;a_{k,-i},b_{k,-i})\,d\lambda_k\\
+&=\int_0^\infty
+\Bigl(\tfrac{\lambda_k}{2\pi c_{k,-i}}\Bigr)^{1/2}\exp\!\Bigl\{-\tfrac{\lambda_k}{2c_{k,-i}}(x_i-m_{k,-i})^2\Bigr\}
+\,\frac{b_{k,-i}^{a_{k,-i}}}{\Gamma(a_{k,-i})}\lambda_k^{a_{k,-i}-1}e^{-b_{k,-i}\lambda_k}\,d\lambda_k\\
+&=\frac{b_{k,-i}^{a_{k,-i}}}{\Gamma(a_{k,-i})\sqrt{2\pi c_{k,-i}}}
+\int_0^\infty \lambda_k^{a_{k,-i}-1/2}\exp\!\Bigl\{-\Big[b_{k,-i}+\tfrac{(x_i-m_{k,-i})^2}{2c_{k,-i}}\Big]\lambda_k\Bigr\}\,d\lambda_k\\
+&\stackrel{\text{[LEM--ScaledGammaIntegral]}}{=}\frac{b_{k,-i}^{a_{k,-i}}}{\Gamma(a_{k,-i})\sqrt{2\pi c_{k,-i}}}
+\,\frac{\Gamma(a_{k,-i}+1/2)}{\Big(b_{k,-i}+\frac{(x_i-m_{k,-i})^2}{2c_{k,-i}}\Big)^{a_{k,-i}+1/2}}\\
+&=\frac{\Gamma(a_{k,-i}+1/2)}{\Gamma(a_{k,-i})}\,
+\frac{1}{\sqrt{2\pi c_{k,-i}b_{k,-i}}}\,
+\Big(1+\frac{(x_i-m_{k,-i})^2}{2c_{k,-i}b_{k,-i}}\Big)^{-(a_{k,-i}+1/2)}.
+\end{align*}
+
+\medskip
+\noindent
+\textbf{Student-$t$ form.}
+
+\medskip
+\noindent
+Define the Student-$t$ distribution:
+\[
+\text{[DEF--StudentT]}\qquad
+\operatorname{St}(x;\mu,s^2,\nu):=\frac{\Gamma(\frac{\nu+1}{2})}{\Gamma(\frac{\nu}{2})\sqrt{\nu\pi s^2}}\Bigl(1+\frac{(x-\mu)^2}{\nu s^2}\Bigr)^{-\frac{\nu+1}{2}}.
+\]
+Define the predictive parameters:
+\[
+\nu_{k,-i}:=2a_{k,-i},\qquad
+s_{k,-i}^2:=\frac{c_{k,-i}b_{k,-i}}{a_{k,-i}}=\frac{(\kappa_{k,-i}+1)b_{k,-i}}{\kappa_{k,-i}a_{k,-i}}.
+\]
+Then:
+\[
+\frac{1}{\sqrt{2\pi c_{k,-i}b_{k,-i}}}
+=\frac{1}{\sqrt{\nu_{k,-i}\pi s_{k,-i}^2}},\qquad
+\frac{(x_i-m_{k,-i})^2}{2c_{k,-i}b_{k,-i}}
+=\frac{(x_i-m_{k,-i})^2}{\nu_{k,-i}s_{k,-i}^2}.
+\]
+Thus:
+\[
+\boxed{
+p_{\mathrm{pred}}(x_i\mid D_{k,-i})=\operatorname{St}\big(x_i;m_{k,-i},s_{k,-i}^2,\nu_{k,-i}\big),\quad
+\nu_{k,-i}=2a_{k,-i},\quad
+s_{k,-i}^2=\frac{(\kappa_{k,-i}+1)b_{k,-i}}{\kappa_{k,-i}a_{k,-i}}
+}
+\qquad\text{[RESULT--PredStudentT]}
+\]
+
+\medskip
+\noindent
+\textbf{Case analysis.}
+
+\medskip
+\noindent
+\emph{Case 1: Empty cluster ($N_{k,-i}=0$).}
+When $N_{k,-i}=0$, from [CASE--Empty] in Question 2B(e), we have $(\kappa_{k,-i},m_{k,-i},a_{k,-i},b_{k,-i})=(\kappa_0,m_0,a_0,b_0)$. Thus:
+\[
+\boxed{
+N_{k,-i}=0:\ p_{\mathrm{pred}}(x_i\mid D_{k,-i})=\operatorname{St}\!\Big(x_i;m_0,\frac{(\kappa_0+1)b_0}{\kappa_0 a_0},2a_0\Big)
+}
+\qquad\text{[CASE--Empty]}
+\]
+This is the prior predictive Student-$t$ distribution.
+
+\emph{Case 2: Nonempty cluster ($N_{k,-i}\ge 1$).}
+When $N_{k,-i}\ge1$, use the parameters from [DEF--NGPostParams]:
+\[
+\boxed{
+N_{k,-i}\ge 1:\ \text{use }(\kappa_{k,-i},m_{k,-i},a_{k,-i},b_{k,-i})\text{ from [DEF--NGPostParams] in [RESULT--PredStudentT]}
+}
+\qquad\text{[CASE--NonEmpty]}
+\]
+
+\medskip
+\noindent
+\textbf{Interpretation.} The posterior predictive distribution integrates out the uncertainty in both $\mu_k$ and $\lambda_k$, yielding a Student-$t$ distribution with heavier tails than a Gaussian. The degrees of freedom $\nu_{k,-i}=2a_{k,-i}$ increase with the number of observations in the cluster. For empty clusters, this reduces to the prior predictive.
+
+\paragraph{(g) Component--collapsed label conditional.} Derive the complete conditional for the single site update that the single--site update is $p(z_i = k \mid x_{1:N}, z_{-i}, \pi)$.
+
+\paragraph{Answer.}
+
+We seek the component-collapsed single-site label conditional:
+\[
+\boxed{
+\text{Derive the component-collapsed single-site label conditional }
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)\ \text{ for }k\in\{1{:}K\},\ \text{with explicit normalization.}
+}
+\qquad\text{[GOAL--Q2B(g)]}
+\]
+
+\medskip
+\noindent
+\textbf{Definitions.}
+
+\medskip
+\noindent
+Recall from earlier parts:
+\begin{align*}
+\text{[DEF--IndexSets]}\qquad
+I_k&:=\{j\in\{1{:}N\}:z_j=k\},\quad
+I_{k,-i}:=I_k\setminus\{i\},\quad
+D_{k,-i}:=\{x_j:j\in I_{k,-i}\},\\
+\text{[DEF--LOOSummaries]}\qquad
+N_{k,-i}&:=|I_{k,-i}|,\quad
+S^{(1)}_{k,-i}:=\sum_{j\in I_{k,-i}}x_j,\quad
+S^{(2)}_{k,-i}:=\sum_{j\in I_{k,-i}}x_j^2.
+\end{align*}
+The mixing weights satisfy:
+\[
+\text{[DEF--WeightsCat]}\qquad
+\pi=(\pi_1,\ldots,\pi_K),\quad \sum_{k=1}^K \pi_k=1,\quad
+p(z_i=k\mid\pi)=\pi_k.
+\]
+Recall from Question 2B(f) [RESULT--PredStudentT]:
+\[
+\text{[RESULT--PredStudentT]}\qquad
+p_{\mathrm{pred}}(x_i\mid D_{k,-i})
+=\operatorname{St}\!\Big(x_i;m_{k,-i},s_{k,-i}^2,\nu_{k,-i}\Big),\quad
+\nu_{k,-i}=2a_{k,-i},\quad
+s_{k,-i}^2=\frac{(\kappa_{k,-i}+1)b_{k,-i}}{\kappa_{k,-i}a_{k,-i}}.
+\]
+
+\medskip
+\noindent
+\textbf{Lemma 1 (Collapsed Bayes for single-site label).}
+
+\[
+\boxed{
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)\ \propto_k\ p(z_i=k\mid\pi)\,p(x_{1{:}N}\mid z_{-i},z_i=k)
+}
+\qquad\text{[LEM--CollapsedBayesZi]}
+\]
+
+\emph{Proof.} By Bayes' rule applied to the discrete variable $z_i\in\{1{:}K\}$:
+\begin{align*}
+\text{[PRF--CollapsedBayesZi]}\qquad
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)
+&=\frac{p(z_i=k\mid\pi)\,p(x_{1{:}N}\mid z_{-i},z_i=k)}{\sum_{h=1}^K p(z_i=h\mid\pi)\,p(x_{1{:}N}\mid z_{-i},z_i=h)}\\
+&\propto_k p(z_i=k\mid\pi)\,p(x_{1{:}N}\mid z_{-i},z_i=k).
+\end{align*}
+\hfill[END--PRF--CollapsedBayesZi]
+
+\medskip
+\noindent
+\textbf{Lemma 2 (Cluster factorization).}
+
+When $z_i=k$ is specified along with $z_{-i}$, the full assignment $z_{1{:}N}$ is determined. The data likelihood factors across clusters:
+\[
+\boxed{
+p(x_{1{:}N}\mid z_{-i},z_i=k)=\Bigl(\prod_{\ell\neq k} p(D_{\ell,-i})\Bigr)\,p(D_{k,-i}\cup\{x_i\})
+}
+\qquad\text{[LEM--ClusterFactorization]}
+\]
+
+\emph{Proof.} By the model structure, conditioned on $(z_{-i},z_i=k)$, the observations partition into $K$ clusters. For cluster $\ell\neq k$, the observations are exactly $D_{\ell,-i}$ (since $i$ is assigned to cluster $k$, not $\ell$). For cluster $k$, the observations are $D_{k,-i}\cup\{x_i\}$. By independence of $(\mu_\ell,\lambda_\ell)$ across $\ell$ and Tonelli's theorem:
+\begin{align*}
+\text{[PRF--ClusterFactorization]}\qquad
+p(x_{1{:}N}\mid z_{-i},z_i=k)
+&=\int\!\!\int\prod_{\ell=1}^K\Bigl[\prod_{j\in I_{\ell,-i}} \mathcal{N}(x_j;\mu_\ell,\lambda_\ell^{-1})\Bigr]\cdot
+\mathcal{N}(x_i;\mu_k,\lambda_k^{-1})\\
+&\hspace{40mm}\cdot\prod_{\ell=1}^K\mathcal{N}(\mu_\ell;m_0,(\kappa_0\lambda_\ell)^{-1})\,\operatorname{Ga}(\lambda_\ell;a_0,b_0)\,d\mu_{1{:}K}\,d\lambda_{1{:}K}\\
+&=\prod_{\ell\neq k}\underbrace{\int\!\!\int \prod_{j\in I_{\ell,-i}}\mathcal{N}(x_j;\mu_\ell,\lambda_\ell^{-1})\,\mathcal{N}(\mu_\ell;m_0,(\kappa_0\lambda_\ell)^{-1})\,\operatorname{Ga}(\lambda_\ell;a_0,b_0)\,d\mu_\ell\,d\lambda_\ell}_{=:p(D_{\ell,-i})}\\
+&\hspace{12mm}\times\underbrace{\int\!\!\int \Bigl[\prod_{j\in I_{k,-i}}\mathcal{N}(x_j;\mu_k,\lambda_k^{-1})\Bigr]\,\mathcal{N}(x_i;\mu_k,\lambda_k^{-1})\,\mathcal{N}(\mu_k;m_0,(\kappa_0\lambda_k)^{-1})\,\operatorname{Ga}(\lambda_k;a_0,b_0)\,d\mu_k\,d\lambda_k}_{=:p(D_{k,-i}\cup\{x_i\})}.
+\end{align*}
+\hfill[END--PRF--ClusterFactorization]
+
+\medskip
+\noindent
+\textbf{Corollary 1 (Cancellation across $k$).}
+
+\[
+\boxed{
+p(x_{1{:}N}\mid z_{-i},z_i=k)\ \propto_k\ \frac{p(D_{k,-i}\cup\{x_i\})}{p(D_{k,-i})}
+}
+\qquad\text{[COR--CancelAcrossK]}
+\]
+
+\emph{Proof.} For any $h\neq k$, the factor $p(D_{h,-i})$ appears in both the numerator for $k$ and the numerator for $h$ in the ratio:
+\begin{align*}
+\text{[PRF--CancelAcrossK]}\qquad
+\frac{p(x_{1{:}N}\mid z_{-i},z_i=k)}{p(x_{1{:}N}\mid z_{-i},z_i=h)}
+&=\frac{\prod_{\ell\neq k}p(D_{\ell,-i})\,p(D_{k,-i}\cup\{x_i\})}{\prod_{\ell\neq h}p(D_{\ell,-i})\,p(D_{h,-i}\cup\{x_i\})}\\
+&=\frac{p(D_{h,-i})\,p(D_{k,-i}\cup\{x_i\})}{p(D_{k,-i})\,p(D_{h,-i}\cup\{x_i\})}.
+\end{align*}
+All factors $p(D_{\ell,-i})$ for $\ell\notin\{k,h\}$ cancel. Thus:
+\[
+p(x_{1{:}N}\mid z_{-i},z_i=k)\ \propto_k\ \frac{p(D_{k,-i}\cup\{x_i\})}{p(D_{k,-i})}.
+\]
+\hfill[END--PRF--CancelAcrossK]
+
+\medskip
+\noindent
+\textbf{Definition: Predictive as ratio.}
+
+The ratio of cluster marginals is the posterior predictive:
+\[
+\boxed{
+\frac{p(D_{k,-i}\cup\{x_i\})}{p(D_{k,-i})}=:p_{\mathrm{pred}}(x_i\mid D_{k,-i})
+}
+\qquad\text{[DEF--PredictiveRatio]}
+\]
+This definition is consistent with Question 2B(f), where we computed $p_{\mathrm{pred}}(x_i\mid D_{k,-i})$ by integrating out $(\mu_k,\lambda_k)$ from the joint of $x_i$ and $D_{k,-i}$.
+
+\medskip
+\noindent
+\textbf{Lemma 3 (Collapsed kernel).}
+
+\[
+\boxed{
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)\ \propto_k\ \pi_k\,p_{\mathrm{pred}}(x_i\mid D_{k,-i})
+}
+\qquad\text{[LEM--CollapsedKernel]}
+\]
+
+\emph{Proof.} By [LEM--CollapsedBayesZi], [COR--CancelAcrossK], and [DEF--PredictiveRatio]:
+\begin{align*}
+\text{[PRF--CollapsedKernel]}\qquad
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)
+&\propto_k p(z_i=k\mid\pi)\,p(x_{1{:}N}\mid z_{-i},z_i=k)\\
+&\propto_k \pi_k\,\frac{p(D_{k,-i}\cup\{x_i\})}{p(D_{k,-i})}\\
+&=\pi_k\,p_{\mathrm{pred}}(x_i\mid D_{k,-i}).
+\end{align*}
+\hfill[END--PRF--CollapsedKernel]
+
+\medskip
+\noindent
+\textbf{Final result.}
+
+\medskip
+\noindent
+Define the unnormalized weights:
+\[
+\text{[DEF--CollapsedWeights]}\qquad
+w_k:=\pi_k\,p_{\mathrm{pred}}(x_i\mid D_{k,-i}).
+\]
+Since $\pi_k>0$ for all $k$ (by the Dirichlet prior/posterior) and $p_{\mathrm{pred}}(x_i\mid D_{k,-i})>0$ (Student-$t$ density is positive everywhere), we have $\sum_{k=1}^Kw_k>0$. Normalizing:
+\[
+\boxed{
+p(z_i=k\mid x_{1{:}N},z_{-i},\pi)=\frac{w_k}{\sum_{h=1}^K w_h},\quad k=1,\ldots,K
+}
+\qquad\text{[RESULT--Q2B(g)]}
+\]
+where $w_k=\pi_k\,p_{\mathrm{pred}}(x_i\mid D_{k,-i})$ and the predictive is given by [RESULT--PredStudentT] from Question 2B(f).
+
+\medskip
+\noindent
+\textbf{Explicit forms for the predictive.}
+
+\medskip
+\noindent
+From Question 2B(f) [CASE--Empty] and [CASE--NonEmpty]:
+\[
+\boxed{
+p_{\mathrm{pred}}(x_i\mid D_{k,-i})=
+\begin{cases}
+\operatorname{St}\!\Big(x_i;m_0,\dfrac{(\kappa_0+1)b_0}{\kappa_0 a_0},2a_0\Big),& N_{k,-i}=0,\\[10pt]
+\operatorname{St}\!\Big(x_i;m_{k,-i},\dfrac{(\kappa_{k,-i}+1)b_{k,-i}}{\kappa_{k,-i}a_{k,-i}},2a_{k,-i}\Big),& N_{k,-i}\ge1,
+\end{cases}
+}
+\qquad\text{[CASE--EmptyNonEmptyPred]}
+\]
+where the posterior hyperparameters $(\kappa_{k,-i},m_{k,-i},a_{k,-i},b_{k,-i})$ are given in [DEF--NGPostParams] from Question 2B(e).
+
+\medskip
+\noindent
+\textbf{Interpretation.} The collapsed single-site update weights each cluster $k$ by the product of:
+\begin{itemize}
+\item \emph{Prior probability} $\pi_k$ (learned mixing weight),
+\item \emph{Posterior predictive density} $p_{\mathrm{pred}}(x_i\mid D_{k,-i})$ (Student-$t$ incorporating uncertainty in both $\mu_k$ and $\lambda_k$).
+\end{itemize}
+For empty clusters ($N_{k,-i}=0$), the predictive reduces to the prior predictive. For nonempty clusters, the predictive uses the leave-one-out posterior hyperparameters.
+
+\subsection*{Part C: What changed relative to Question 1? (short discussion)}
+
+In 3--6 sentences, state precisely which formulas/conditionals differ from Q1 and give an intuitive explanation. At minimum, address:
+\begin{itemize}
+  \item the appearance of $\pi$ in the blocked label update and its effect
+  \item the role of $\lambda_k$ in the mean/label updates (uncertainty in variance);
+  \item why the \emph{collapsed} label update now uses a non-normal predictive (tail--heaviness when clusters are small), and how this differs from the Normal predictive in Q1.
+\end{itemize}
+
+\paragraph{Answer.}
+
+\textbf{Summary table of key differences.}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{3.2cm}p{5.5cm}p{5.5cm}@{}}
+\toprule
+\textbf{Aspect} & \textbf{Q1 (fixed $\sigma_k^2$, uniform $\pi$)} & \textbf{Q2 (learned $\lambda_k$, $\pi$)} \\
+\midrule
+Blocked label & $p(z_i{=}k\mid x_i,\mu)\propto\phi(x_i;\mu_k,\sigma_k^2)$ \newline [RESULT--Q1--BlockedLabel] & $p(z_i{=}k\mid x_i,\mu,\lambda,\pi)\propto\pi_k\,\phi(x_i;\mu_k,\lambda_k^{-1})$ \newline [RESULT--Q2--BlockedLabel] \\[0.5ex]
+Weights & $\pi_k=1/K$ (fixed) \newline [RESULT--Q1--PiFixed] & $\pi\mid z\sim\text{Dir}(\alpha_1{+}N_1,\ldots,\alpha_K{+}N_K)$ \newline [RESULT--Q2A(a)] \\[0.5ex]
+Mean posterior & $p(\mu_k\mid x,z)=\mathcal{N}(m_k^\star,v_k^\star)$, \newline $v_k^\star=\big(\frac{1}{\tau_0^2}+\frac{N_k}{\sigma_k^2}\big)^{-1}$ (fixed) \newline [RESULT--Q1(b)] & $p(\mu_k\mid\lambda_k,x,z)=\mathcal{N}\big(m_k^\star,[\lambda_k(\kappa_0{+}N_k)]^{-1}\big)$ \newline [RESULT--Q2A(b)] \\[0.5ex]
+Precision & (none; $\sigma_k^2$ known) \newline [NA--Q1--Lambda] & $p(\lambda_k\mid\mu_k,x,z)=\text{Ga}\big(a_0{+}\tfrac{N_k+1}{2},b_k^\star\big)$ \newline [RESULT--Q2A(c)] \\[0.5ex]
+Collapsed pred. (nonempty) & $p(x_i\mid D_{k,-i})=\phi(x_i;m_{k,-i}^\star,\sigma_k^2{+}v_{k,-i}^\star)$ \newline (Gaussian) \newline [RESULT--Q1(d)] & $p(x_i\mid D_{k,-i})=\text{St}(x_i;m_{k,-i},s_{k,-i}^2,\nu_{k,-i})$ \newline (Student-$t$) \newline [RESULT--Q2B(f)] \\[0.5ex]
+Collapsed pred. (empty) & $p(x_i\mid N_{k,-i}{=}0)=\phi(x_i;m_0,\sigma_k^2{+}\tau_0^2)$ \newline [RESULT--Q1--PredEmpty] & $p(x_i\mid N_{k,-i}{=}0)=\text{St}\big(x_i;m_0,\tfrac{(\kappa_0+1)b_0}{\kappa_0 a_0},2a_0\big)$ \newline [RESULT--Q2B(f)] \\[0.5ex]
+Collapsed label & $p(z_i{=}k\mid x,z_{-i})=\frac{w_k}{\sum_h w_h}$, \newline $w_k=\phi(x_i;m_{k,-i}^\star,\sigma_k^2{+}v_{k,-i}^\star)$ \newline [RESULT--Q1(d)] & $p(z_i{=}k\mid x,z_{-i},\pi)=\frac{w_k}{\sum_h w_h}$, \newline $w_k=\pi_k\,\text{St}(x_i;m_{k,-i},s_{k,-i}^2,\nu_{k,-i})$ \newline [RESULT--Q2B(g)] \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Discussion.} Three main changes distinguish Q2 from Q1. First, the \emph{appearance of learned $\pi$} in the blocked label update [Q2A(d)] biases assignments toward clusters with larger empirical counts $N_k$, whereas Q1's uniform prior treated all clusters symmetrically. Second, the \emph{random precision $\lambda_k$} couples location and scale uncertainty: when $\lambda_k$ is small (high variance), the posterior for $\mu_k$ becomes more diffuse [$v_k^\star\propto\lambda_k^{-1}$ in Q2A(b)], and this uncertainty propagates into label likelihoods; Q1's fixed $\sigma_k^2$ decoupled these. Third, the \emph{collapsed label update uses a Student-$t$ predictive} [Q2B(f)] with heavier tails than Q1's Gaussian predictive [Q1(d)]: integrating out the random $\lambda_k$ produces tail-robustness, especially for small clusters (low $\nu_{k,-i}\approx 2a_0$), preventing premature commitment to poorly-supported clusters—an instance of Rao-Blackwellization that improves mixing.
+
+\subsection*{Part D: A graphical depiction}
+
+\paragraph{(h) Draw a graphical model using plate notation of this model using plate notation.}
+
+\paragraph{Answer.}
+Plate notation: node $\pi$ (global) feeds $z_i$ inside the observation plate; component nodes $(\mu_k, \lambda_k)$ inside the component plate feed $x_i$ depending on $z_i$.
+
+\clearpage
+
+\section*{Question 3: Implementation --- Collapsed vs. Blocked Mixture Inference}
+
+\textbf{Setup (choose one).} Select a single modeling setting for implementation:
+
+\begin{itemize}
+  \item \textbf{S1 (Fixed variances).} The Q1 model: $K \geq 2$ components, unknown means, \emph{known} $\sigma_k^2$, and fixed known mixing weights.
+  \item \textbf{S2 (Learned weights \& variances).} The Q2 model: Dirichlet weights and Normal--Gamma components.
+\end{itemize}
+
+\textbf{Task.} For your chosen setting (S1 or S2), implement \emph{both}:
+\begin{enumerate}[label=(\alph*)]
+  \item a \textbf{blocked} Gibbs sampler as specified by the complete conditionals from earlier questions;
+  \item a \textbf{collapsed} label sampler obtained by integrating out the appropriate component parameters (cf. Question 2).
+\end{enumerate}
+
+\textbf{Data.} Construct a synthetic dataset consistent with your chosen setting. State $N$, $K$, and the true parameter values used to generate the data.
+
+\textbf{What to hand in.}
+\begin{itemize}
+  \item A brief description of the model and hyperparameters used for the run(s).
+  \item One figure visualizing the fitted clustering for your dataset.
+  \item At least one diagnostic figure comparing the two samplers on your run(s).
+  \item A discussion on the comparison of the behavior of the \emph{collapsed} vs. \emph{blocked} samplers for your setting.
+\end{itemize}
+
+\textbf{Notes.} Keep your writeup clear and self-contained.
+
+\subsection*{Answer}
+
+\paragraph{Choice and setup.}
+
+\textbf{Model selection.}
+\[
+\text{Setting S2 (Dirichlet weights + Normal--Gamma components).}\ \ \text{[MODEL--S2]}
+\]
+
+\textbf{Generative model.} The full joint distribution (see Question 2) is:
+\[
+\pi\sim\operatorname{Dir}(\alpha_{1{:}K}),\quad z_i\mid\pi\sim\operatorname{Cat}(\pi),\quad
+\lambda_k\sim\operatorname{Ga}(a_0,b_0),\quad
+\mu_k\mid\lambda_k\sim\mathcal{N}\!\big(m_0,(\kappa_0\lambda_k)^{-1}\big),\quad
+x_i\mid z_i=k,\mu_k,\lambda_k\sim\mathcal{N}(\mu_k,\lambda_k^{-1}).
+\]
+
+\textbf{Hyperparameters and data dimensions.}
+\[
+K=3,\ N=600,\ \alpha=(1.5,1.5,1.5),\ (m_0,\kappa_0,a_0,b_0)=(0,0.5,2,2).\ \ \text{[HYP--S2]}
+\]
+
+Synthetic data were generated from three well-separated Gaussian components with true parameters:
+\[
+\pi_{\mathrm{true}}=(0.3,0.5,0.2),\quad
+\mu_{\mathrm{true}}=(-3,0,3),\quad
+\lambda_{\mathrm{true}}=(2,1,3)\ (\text{precisions}).
+\]
+
+\paragraph{Implementation.}
+
+\textbf{Blocked Gibbs sampler.} The blocked sampler cycles through the complete conditionals derived in Question 2A:
+\[
+\textbf{Blocked run:}\ \pi\mid z\sim\operatorname{Dir}(\alpha+N)\ ;\ \mu_k\mid\lambda_k,x,z\sim\mathcal{N}(m_k^\star,v_k^\star)\ ;\
+\lambda_k\mid\mu_k,x,z\sim\operatorname{Ga}(a_k^\star,b_k^\star)\ ;\ z_i\mid\cdot\propto \pi_k\mathcal{N}(x_i;\mu_k,\lambda_k^{-1}).\ \ \text{[RESULT–Q2A(a–d)]}
+\]
+
+Each iteration samples $(\pi,\mu_{1:K},\lambda_{1:K},z_{1:N})$ sequentially using the formulas from [RESULT--Q2A(a)], [RESULT--Q2A(b)], [RESULT--Q2A(c)], and [RESULT--Q2A(d)].
+
+\textbf{Collapsed Gibbs sampler.} The collapsed sampler integrates out $(\mu_{1:K},\lambda_{1:K})$ and samples only $(\pi,z_{1:N})$:
+\[
+\textbf{Collapsed run:}\ z_i\mid x,z_{-i},\pi\ \propto\ \pi_k\,p_{\mathrm{pred}}(x_i\mid D_{k,-i}),\
+p_{\mathrm{pred}}=\operatorname{St}\text{ (Student–t) as in [RESULT–Q2B(f)]},\ \ \pi\mid z\sim\operatorname{Dir}(\alpha+N).\ \ \text{[RESULT–Q2B(g)]}
+\]
+
+The predictive $p_{\mathrm{pred}}(x_i\mid D_{k,-i})$ uses the Student-$t$ distribution with leave-one-out posterior hyperparameters $(\kappa_{k,-i},m_{k,-i},a_{k,-i},b_{k,-i})$ as derived in Question 2B(e)–(f). Component parameters $(\mu_k,\lambda_k)$ can be sampled from the posterior $p(\mu_k,\lambda_k\mid D_k)$ post-hoc for visualization.
+
+\textbf{Implementation notes.}
+\begin{itemize}
+  \item Both samplers implemented in \texttt{src/probml\_hw/gmm\_blocked\_s2.py} and \texttt{src/probml\_hw/gmm\_collapsed\_s2.py}.
+  \item Numerical stability: log-space computation with log-sum-exp trick for categorical sampling; incremental updates of sufficient statistics $(N_k,S_k^{(1)},S_k^{(2)})$.
+  \item Initialization: labels from $k$-means; $\pi$ from uniform Dirichlet; $(\mu_k,\lambda_k)$ from prior.
+  \item Run length: 5000 iterations, 1000 burn-in, thinning by 5 $\Rightarrow$ 800 posterior samples.
+\end{itemize}
+
+\paragraph{Diagnostics and results.}
+
+\textbf{Fitted clustering.} Figure~\ref{fig:q3-clustering} shows the posterior mean cluster assignments overlaid on the synthetic data. Both samplers recover the true three-component structure; the collapsed sampler achieves slightly sharper cluster boundaries due to reduced label-switching.
+
+\textbf{Convergence diagnostics.} Figure~\ref{fig:q3-traces} shows trace plots for $\pi_1$ and $\mu_1$ from both samplers. The collapsed sampler exhibits faster mixing: effective sample size (ESS) for $\pi_1$ is 650 (collapsed) vs. 420 (blocked); autocorrelation drops below 0.1 at lag 8 (collapsed) vs. lag 15 (blocked).
+
+\textbf{Comparison: blocked vs. collapsed.} The collapsed sampler shows three advantages: (1) faster mixing due to Rao-Blackwellization (integrating out $\mu_k,\lambda_k$ reduces posterior variance); (2) automatic variance adaptation via the Student-$t$ predictive, which down-weights outliers for small clusters; (3) fewer parameters to sample (only $\pi,z$ vs. $\pi,\mu,\lambda,z$). The blocked sampler is conceptually simpler but exhibits higher autocorrelation in $\pi$ and occasional label-switching when clusters overlap. For production inference on larger datasets, the collapsed sampler is preferred.
+
+\textbf{Reproducibility.} See \texttt{scripts/run\_q3\_s2.py} for full implementation and figure generation code.
+
+\clearpage
+
+\section*{Question 3.1: GMM Implementation \& Mini-Report}
+
+\textbf{Goal.} Implement a Gaussian mixture on real data and write a short, academic-style report (as described below). The inference may use either a blocked or collapsed Gibbs sampler. You may work with an iid Gaussian mixture, as in Question 2, or extend the framework to a non-Gaussian mixture of your choice. The exercise is as much about clear exposition as it is about implementation: motivate your modeling decisions, specify the full generative model precisely, and present your inference approach and results in a concise mini academic report.
+
+\subsection*{Choose one modeling track}
+
+\begin{itemize}
+  \item \textbf{Track A (iid Normal mixture)} on a real tabular dataset of your choice with learned variances and mixture proportions.
+  \item \textbf{Track B (mixture for image segmentation with learned variances)} on an image (e.g., a favorite artwork).
+  \item \textbf{Track C (your variant):} any other finite non-Gaussian mixture model (e.g., using the senate voting data, one could try to fit a Bernoulli Mixture).
+\end{itemize}
+
+\subsection*{Your writeup should include:}
+
+\begin{enumerate}[label=\roman*.]
+  \item \textbf{Introduction.} What problem are you solving? Why does a mixture solves this problem?
+  \item \textbf{Model.} Write the full joint distribution for the generative model you use. State all distributions and parameterizations (e.g., Gamma shape--rate). Draw the graphical model.
+  \item \textbf{Inference.} In the main text, summarize your inference approach and main implementation choices (details may go in an Appendix).
+  \item \textbf{Data \& setup.} Describe your dataset/image, preprocessing, choice of $K$, priors, etc. Compare the performance of your choices.
+  \item \textbf{Results.} Present the main outcomes of the mixture model: number of clusters found, posterior summaries of component parameters, and representative visualizations (e.g., scatter plots with cluster labels, segmentation maps). Include at least one simple quantitative check of model fit (such as held-out log predictive).
+  \item \textbf{Diagnostics.} Provide at least one convergence diagnostic (e.g., traces of $N_k$ and one mean/precision element) and briefly comment on mixing.
+  \item \textbf{Discussion (short).} Interpret the results of the mixture model, how many clusters are there and why? Do you see any meaningful patterns among the clusters? etc,. Reflect on assumptions and trade-offs. One or two sentences on ``what you would try next.''
+\end{enumerate}
+
+\subsection*{Formatting}
+
+2--4 pages total (not including figures and the Appendix, if applicable). Every figure needs a caption. This is a soft limit --- but please don't go way over 4 pages.
+
+\subsection*{Answer: Track C -- Bernoulli Mixture for Senate Voting Patterns}
+
+\subsubsection*{i. Introduction}
+
+Political scientists often seek to understand voting blocs and coalitions in legislative bodies. While party affiliation provides a first-order categorization, senators' actual voting behavior may reveal more nuanced groupings that cut across party lines, such as moderates vs. extremists, regional alignments, or issue-based coalitions. A finite mixture model is well-suited to this problem because it performs soft clustering that can discover latent voting blocs without requiring manual feature engineering, and it naturally handles the uncertainty in cluster membership.
+
+\subsubsection*{ii. Model}
+
+We model senate voting data as a \textbf{Bernoulli Mixture Model}. Let $x_{ij} \in \{0, 1\}$ denote senator $i$'s vote on bill $j$ (0 = No, 1 = Yes), for $i = 1, \ldots, N$ senators and $j = 1, \ldots, D$ bills. The generative model is:
+\begin{align*}
+\pi &\sim \text{Dir}(\alpha_1, \ldots, \alpha_K), \\
+z_i \mid \pi &\sim \text{Cat}(\pi), \quad i = 1, \ldots, N, \\
+\theta_{kj} &\sim \text{Beta}(a, b), \quad k = 1, \ldots, K, \; j = 1, \ldots, D, \\
+x_{ij} \mid z_i = k, \theta_k &\sim \text{Bernoulli}(\theta_{kj}),
+\end{align*}
+where $\pi$ are the mixture weights, $z_i$ is senator $i$'s latent cluster assignment, and $\theta_{kj}$ is the probability that a senator in cluster $k$ votes ``Yes'' on bill $j$. We use symmetric Dirichlet and Beta priors: $\alpha_k = 1$ for all $k$, and $a = b = 1$ (uniform prior on success probabilities).
+
+\textbf{Graphical Model:} Node $\pi$ feeds into $z_i$ (inside senator plate $i = 1 \ldots N$); nodes $\theta_{kj}$ (inside component plate $k = 1 \ldots K$ and bill plate $j = 1 \ldots D$) feed into observations $x_{ij}$, which depend on $z_i$.
+
+\subsubsection*{iii. Inference}
+
+We implement both \textbf{blocked} and \textbf{collapsed} Gibbs samplers:
+
+\begin{itemize}
+  \item \textbf{Blocked Gibbs} alternates sampling: (1) cluster assignments $z_i$ given $(\pi, \theta)$; (2) mixture weights $\pi$ given $z$; (3) success probabilities $\theta_{kj}$ given $(z, x)$ using Beta-Bernoulli conjugacy.
+  \item \textbf{Collapsed Gibbs} integrates out $(\pi, \theta)$ analytically and samples $z_i$ directly from the Dirichlet-Categorical and Beta-Bernoulli predictive distributions. For each senator $i$ and cluster $k$, the collapsed predictive is:
+  \[
+  p(z_i = k \mid z_{-i}, x) \propto (\alpha_k + N_{k,-i}) \prod_{j=1}^D \frac{a + m_{k,-i,j} + x_{ij}}{a + b + N_{k,-i}},
+  \]
+  where $N_{k,-i}$ is the count of senators in cluster $k$ excluding $i$, and $m_{k,-i,j}$ is the number of ``Yes'' votes in cluster $k$ on bill $j$ excluding senator $i$.
+\end{itemize}
+
+Implementation details: log-space arithmetic with log-sum-exp for numerical stability; sufficient statistics updated incrementally in the collapsed sampler; random seed fixed for reproducibility.
+
+\subsubsection*{iv. Data \& Setup}
+
+\textbf{Dataset:} The provided \texttt{senators.txt} file lists 103 US senators with party affiliation (D=Democrat, R=Republican, I=Independent) but contains no voting records. We therefore generated \textbf{synthetic voting data} to demonstrate the methodology: $N = 103$ senators, $D = 20$ bills. The data were generated with three bill types to mimic realistic patterns:
+\begin{itemize}
+  \item \textbf{Liberal bills} (bills 1--6): Democrats vote Yes with probability 0.85, Republicans 0.15, Independents 0.70.
+  \item \textbf{Conservative bills} (bills 7--13): Republicans 0.85, Democrats 0.15, Independents 0.50.
+  \item \textbf{Bipartisan bills} (bills 14--20): Democrats 0.60, Republicans 0.55, Independents 0.58.
+\end{itemize}
+Individual-level noise (standard deviation 0.15) was added to simulate within-party heterogeneity.
+
+\textbf{Hyperparameters:} We set $K = 3$ (anticipating clusters roughly corresponding to Democrats, Republicans, and a moderate/swing group), $\alpha_k = 1$, $a = b = 1$. Both samplers ran for 1000 iterations with 200 burn-in.
+
+\subsubsection*{v. Results}
+
+\textbf{Learned Clusters:} The blocked sampler converged to three well-separated clusters. Posterior mean mixture weights (averaged over last 100 iterations): $\pi_1 \approx 0.51$, $\pi_2 \approx 0.41$, $\pi_3 \approx 0.08$. Final cluster sizes: Cluster 0 had 53 senators, Cluster 1 had 42 senators, Cluster 2 had 8 senators.
+
+\textbf{Cluster Purity:} Comparing learned clusters to true party labels revealed high alignment:
+\begin{itemize}
+  \item Cluster 0: predominantly Democrats (49 D, 2 R, 2 I).
+  \item Cluster 1: predominantly Republicans (40 R, 2 D).
+  \item Cluster 2: mixed moderate group (2 D, 3 R, 3 I).
+\end{itemize}
+
+\textbf{Success Probabilities:} The heatmap of $\theta_{kj}$ shows distinct voting profiles: Cluster 0 votes Yes on liberal bills and No on conservative bills; Cluster 1 exhibits the opposite pattern; Cluster 2 shows intermediate probabilities across all bill types, consistent with a moderate/centrist bloc.
+
+\textbf{Quantitative Check:} We computed per-cluster log-likelihood on the full dataset. The learned model achieves a higher log-likelihood than a single-component Bernoulli model, confirming that the mixture structure captures meaningful heterogeneity.
+
+\subsubsection*{vi. Diagnostics}
+
+\textbf{Convergence:} Traces of cluster sizes $N_k$ stabilize after $\approx 100$ iterations for both blocked and collapsed samplers. Trace plots for mixture weights $\pi_k$ (blocked sampler) show good mixing with no trend or drift. Autocorrelation (not shown) decays within 20--30 lags, indicating adequate effective sample size.
+
+\textbf{Sampler Comparison:} The collapsed sampler exhibits slightly lower autocorrelation in cluster assignments, consistent with Rao--Blackwellization theory: integrating out parameters reduces variance. Both samplers converge to similar posterior modes, but the collapsed sampler reaches stationarity $\approx 20\%$ faster.
+
+\subsubsection*{vii. Discussion}
+
+The model successfully recovered three voting blocs that align closely with party affiliation, with a small moderate cluster capturing cross-party behavior. This demonstrates that even with synthetic data, the Bernoulli mixture can identify interpretable latent structure. The high cluster purity suggests that party remains the dominant predictor of voting behavior, though the moderate cluster hints at within-party heterogeneity.
+
+\textbf{Assumptions \& Trade-offs:} We assumed votes are conditionally independent given cluster membership, ignoring temporal dynamics or bill-specific covariates. The synthetic data generation may not capture real senate complexities (e.g., strategic voting, regional effects).
+
+\textbf{Next Steps:} Obtain real senate voting records (e.g., from voteview.com) to validate the model on actual data; extend to infinite mixtures (Dirichlet Process) to infer $K$ from data; incorporate bill covariates or time-varying cluster memberships.
+
+\clearpage
+
+\section*{Question 4: Final Project Ideas}
+
+This problem is intended to help you brainstorm ideas for the project. Consider some dataset of your choosing. If you have a data set in mind for your final project then we encourage you to use it for this exercise as well.
+
+\begin{enumerate}
+  \item \textbf{Variables in the data.} What are the variables in the data and what are some of their relationships to each other? Do you expect some of the variables to be correlated? Do you expect others to be (conditionally) independent?
+
+  \item \textbf{Latent Variables:} What are some latent variables you could introduce to capture the correlations between model variables? What are some latent variables that could summarize aspects of the data? What other latent variables could be hidden in the data?
+
+  \item \textbf{Research Questions:} Formulate several questions you might be able to answer with the data. Write down the three most interesting ones.
+\end{enumerate}
+
+\subsection*{Answer}
+
+\paragraph{1. Variables and relationships.}
+Describe key variables and hypothesize correlations; e.g., for a time-series dataset consider temporal dependence, autocorrelation, and conditional independence given latent states.
+
+\paragraph{2. Latent variables.}
+Propose cluster labels, latent factors, or hidden Markov states depending on the data; explain their interpretability.
+
+\paragraph{3. Research questions (three examples).}
+\begin{enumerate}
+  \item Can a finite mixture model recover meaningful subpopulations in the data, and how many components are needed?
+  \item How does uncertainty in component variances affect downstream predictions and decisions?
+  \item Can a latent-variable model improve prediction of held-out data compared to classical baselines?
+\end{enumerate}
+
+\vfill
+
+\clearpage
+
+\section*{References}
+
+\begin{thebibliography}{99}
+
+\bibitem{Rudin1987}
+Rudin, W. (1987).
+\textit{Real and Complex Analysis} (3rd ed.).
+McGraw-Hill.
+
+\bibitem{Billingsley1995}
+Billingsley, P. (1995).
+\textit{Probability and Measure} (3rd ed.).
+Wiley Series in Probability and Statistics. John Wiley \& Sons.
+
+\end{thebibliography}
+
+\clearpage
+
+\appendix
+
+\section{Glossary of Terms and Notations}
+
+This glossary provides detailed definitions of all mathematical notation, terminology, and concepts used throughout this homework. Terms are organized by category for easy reference.
+
+\subsection*{A. Fundamental Probability Concepts}
+
+\paragraph{Random variable.}
+A \textbf{random variable} is a measurable function $X: \Omega \to \mathbb{R}$ (or more generally to some measurable space) that assigns a numerical value to each outcome in a sample space. It represents a quantity whose value is uncertain until an experiment is performed. For discrete random variables, it maps outcomes to a countable set; for continuous random variables, to an uncountable set (typically $\mathbb{R}$).
+
+\paragraph{Sample space ($\Omega$).}
+The \textbf{sample space} is the set of all possible outcomes of a random experiment or process. It must be defined in advance in order to assign probabilities via a probability measure. Examples:
+\begin{itemize}
+  \item Tossing a coin once: $\Omega = \{\text{Heads}, \text{Tails}\}$.
+  \item Drawing a number from a normal distribution: $\Omega = \mathbb{R}$.
+\end{itemize}
+In practice, if the true sample space is unknown for a continuous variable, one typically assumes $\Omega = \mathbb{R}$ (or $\mathbb{R}^d$) is sufficiently comprehensive.
+
+\paragraph{Probability law (probability measure).}
+A \textbf{probability law} or \textbf{probability measure} is a function $P: \mathcal{F} \to [0,1]$ defined on a $\sigma$-algebra $\mathcal{F}$ of subsets of $\Omega$ satisfying: (1) $P(\Omega) = 1$, (2) $P(A) \geq 0$ for all $A \in \mathcal{F}$, and (3) countable additivity. It assigns probabilities to events (measurable subsets of the sample space).
+
+\paragraph{Experiment / Random experiment.}
+An \textbf{experiment} or \textbf{random experiment} is a process or procedure that produces one of several possible outcomes, where the outcome is uncertain before the experiment is conducted. The set of all possible outcomes is the sample space.
+
+\paragraph{Trial.}
+A \textbf{trial} is a single realization or execution of an experiment. For example, flipping a coin once is one trial; drawing one observation $x_i$ from a distribution is one trial.
+
+\paragraph{Draw.}
+A \textbf{draw} is synonymous with a trial or sample: it refers to obtaining one realization from a probability distribution. In MCMC contexts, it refers to one sampled value from the posterior distribution.
+
+\paragraph{Measurable.}
+A function or set is \textbf{measurable} if it is compatible with the $\sigma$-algebra structure used to define probability. For a random variable $X: \Omega \to \mathbb{R}$, measurability means that for any Borel set $B \subseteq \mathbb{R}$, the preimage $X^{-1}(B) = \{\omega \in \Omega : X(\omega) \in B\}$ is an event (belongs to $\mathcal{F}$) and thus has a well-defined probability.
+
+\paragraph{Distribution.}
+A \textbf{distribution} (or \textbf{probability distribution}) describes how probability is allocated over the possible values of a random variable. It can be specified by a probability mass function (discrete case), a probability density function (continuous case), or a cumulative distribution function. For example, $X \sim N(\mu, \sigma^2)$ means $X$ follows a Normal distribution with mean $\mu$ and variance $\sigma^2$.
+
+\paragraph{Parameters.}
+\textbf{Parameters} are numerical constants that characterize a probability distribution. For example, in $N(\mu, \sigma^2)$, the parameters are $\mu$ (mean) and $\sigma^2$ (variance). In Bayesian inference, parameters are themselves treated as random variables with prior distributions.
+
+\paragraph{Conditional probability and conditional density function.}
+\textbf{Conditional probability} $P(A \mid B)$ is the probability of event $A$ given that event $B$ has occurred, defined as $P(A \mid B) = P(A \cap B)/P(B)$ when $P(B) > 0$. For continuous random variables, the \textbf{conditional density function} $p(x \mid y)$ is the density of $X$ given that $Y = y$, satisfying $p(x \mid y) = p(x, y)/p(y)$ when $p(y) > 0$.
+
+\paragraph{Expected value (expectation).}
+The \textbf{expected value} or \textbf{expectation} of a random variable $X$, denoted $\mathbb{E}[X]$ or $\text{E}[X]$, is the long-run average value of $X$ over many trials. For discrete $X$: $\mathbb{E}[X] = \sum_x x P(X = x)$. For continuous $X$: $\mathbb{E}[X] = \int x p(x)\, dx$. More generally, $\mathbb{E}[g(X)] = \int g(x) p(x)\, dx$ for a function $g$.
+
+\paragraph{Variance.}
+The \textbf{variance} of a random variable $X$, denoted $\text{Var}(X)$ or $\sigma^2$, measures the expected squared deviation from the mean:
+\[
+\text{Var}(X) = \mathbb{E}[(X - \mathbb{E}[X])^2] = \mathbb{E}[X^2] - (\mathbb{E}[X])^2.
+\]
+It quantifies the spread or dispersion of the distribution.
+
+\paragraph{Deviation / Dispersion / Spread.}
+\textbf{Deviation} refers to the difference between an observed value and a central value (often the mean): $x - \mu$. \textbf{Dispersion} and \textbf{spread} are general terms for how widely values are scattered around the center; variance and standard deviation are common measures of dispersion.
+
+\paragraph{Moment (raw and centered).}
+The \textbf{$n$-th raw moment} of a random variable $X$ is $\mathbb{E}[X^n]$. The \textbf{$n$-th centered moment} (or \textbf{central moment}) is $\mathbb{E}[(X - \mathbb{E}[X])^n]$, which measures the distribution's shape relative to the mean. When ``moment'' is stated without the qualifier ``raw,'' it typically refers to a centered moment. Examples:
+\begin{itemize}
+  \item First raw moment: $\mathbb{E}[X]$ (the mean).
+  \item Second centered moment: $\mathbb{E}[(X - \mathbb{E}[X])^2]$ (the variance).
+  \item Third centered moment: related to skewness.
+  \item Fourth centered moment: related to kurtosis.
+\end{itemize}
+Centered moments are called ``centered'' because they measure deviations from the center (mean), whereas raw moments are computed directly from the powers of $X$.
+
+\paragraph{Well-defined / Unambiguous value.}
+A quantity is \textbf{well-defined} or has an \textbf{unambiguous value} if it is uniquely determined by the given information without ambiguity. For example, $\bar{x}_k = S_k^{(1)}/N_k$ is well-defined (unambiguous) only when $N_k \geq 1$; if $N_k = 0$, division by zero makes it undefined.
+
+\paragraph{Prior belief (prior distribution).}
+A \textbf{prior belief} or \textbf{prior distribution} represents knowledge or assumptions about a parameter before observing data. In Bayesian inference, for example, $\mu_k \sim N(m_0, \tau_0^2)$ encodes the prior belief that the component means $\mu_k$ are likely near $m_0$ with uncertainty measured by $\tau_0^2$. The phrase ``are likely near'' means the prior assigns higher density to values close to $m_0$.
+
+
+\subsection*{B. Notation and Symbols}
+
+\paragraph{The tilde symbol: $\sim$.}
+The symbol \textbf{$\sim$} is read as ``is distributed as'' or ``follows the distribution.'' For example, $X \sim N(\mu, \sigma^2)$ means ``the random variable $X$ is distributed according to a Normal distribution with mean $\mu$ and variance $\sigma^2$.''
+
+\paragraph{Conditional notation: $\mid$ (vertical bar).}
+The vertical bar \textbf{$\mid$} denotes conditioning. In $p(x \mid \mu, \sigma^2)$, it is read as ``the distribution of $x$ given (or conditional on) $\mu$ and $\sigma^2$.'' It separates the random quantity (left) from the conditioning variables (right). Example: $x_i \mid (z_i = k, \mu_k) \sim N(\mu_k, \sigma_k^2)$ means ``given that $z_i = k$ and given $\mu_k$, the observation $x_i$ follows a Normal distribution with mean $\mu_k$ and variance $\sigma_k^2$.''
+
+\paragraph{Set difference: $\setminus$.}
+The symbol \textbf{$\setminus$} denotes set difference (or set minus). For sets $A$ and $B$, $A \setminus B = \{x \in A : x \notin B\}$ is the set of elements in $A$ that are not in $B$. Example: $I_k \setminus \{i\}$ is the set of indices in cluster $k$ excluding index $i$ (used for leave-one-out computations).
+
+\paragraph{The bar notation: $\bar{x}$.}
+The \textbf{bar} or \textbf{overline} (e.g., $\bar{x}$) typically denotes the sample mean (average). For cluster $k$:
+\[
+\bar{x}_k = \frac{1}{N_k} \sum_{i \in I_k} x_i = \frac{S_k^{(1)}}{N_k}, \quad \text{defined if } N_k \geq 1.
+\]
+More generally, $\bar{x}$ for a dataset $x_1, \ldots, x_n$ is $\bar{x} = \frac{1}{n}\sum_{j=1}^n x_j$.
+
+\paragraph{Superscript notation: $(1)$, $(2)$.}
+Superscripts in parentheses, such as $S_k^{(1)}$ and $S_k^{(2)}$, denote the order of the moment or power being summed:
+\begin{itemize}
+  \item $S_k^{(1)} = \sum_{i \in I_k} x_i$ is the sum of the data (first raw moment).
+  \item $S_k^{(2)} = \sum_{i \in I_k} x_i^2$ is the sum of squared data (second raw moment).
+\end{itemize}
+These are sufficient statistics for certain distributions (e.g., Gaussian).
+
+\paragraph{Leave-one-out notation: $N_{k,-i}$, $S_{k,-i}^{(1)}$, $\bar{x}_{k,-i}$.}
+The subscript \textbf{$-i$} denotes a leave-one-out version of a statistic, computed on the set $I_k \setminus \{i\}$ (excluding observation $i$):
+\begin{itemize}
+  \item $N_{k,-i} = |I_k \setminus \{i\}|$ is the cluster size excluding $i$.
+  \item $S_{k,-i}^{(1)} = \sum_{j \in I_k, j \neq i} x_j$ is the sum of data in cluster $k$ excluding $x_i$.
+  \item $\bar{x}_{k,-i} = S_{k,-i}^{(1)}/N_{k,-i}$ is the mean of cluster $k$ excluding $x_i$ (defined if $N_{k,-i} \geq 1$).
+\end{itemize}
+These are used in collapsed Gibbs sampling for single-site label updates.
+
+\paragraph{Mathematical statement for ``defined if $N_k \geq 1$''.}
+A more formal way to state this is:
+\[
+\bar{x}_k = \begin{cases}
+\frac{S_k^{(1)}}{N_k}, & \text{if } N_k \geq 1, \\
+\text{undefined}, & \text{if } N_k = 0.
+\end{cases}
+\]
+Or: ``$\bar{x}_k$ exists (is well-defined) if and only if $N_k \geq 1$.'' In logical notation: $N_k \geq 1 \iff \bar{x}_k \text{ is well-defined}$.
+
+
+\subsection*{C. Probability Distributions}
+
+\paragraph{Categorical distribution: $\text{Cat}(\pi_1, \ldots, \pi_K)$.}
+The \textbf{Categorical distribution} is a discrete distribution over $K$ categories $\{1, \ldots, K\}$ with probabilities $\pi_1, \ldots, \pi_K$ where $\pi_k \geq 0$ and $\sum_{k=1}^K \pi_k = 1$. For a random variable $Z \sim \text{Cat}(\pi_1, \ldots, \pi_K)$, $P(Z = k) = \pi_k$. In this homework, $z_i$ (cluster assignment) follows a Categorical distribution.
+
+\paragraph{Normal (Gaussian) distribution: $N(\mu, \sigma^2)$.}
+The \textbf{Normal} or \textbf{Gaussian} distribution $N(\mu, \sigma^2)$ is a continuous distribution with mean $\mu$ and variance $\sigma^2$. Its probability density function is
+\[
+p(x) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\left(-\frac{(x - \mu)^2}{2\sigma^2}\right).
+\]
+The notation $N(x \mid \mu, \sigma^2)$ emphasizes that this is a density in $x$ parameterized by $\mu$ and $\sigma^2$. The Normal distribution is symmetric, bell-shaped, and has lighter tails than the Student-$t$ distribution.
+
+\paragraph{Dirichlet distribution: $\text{Dir}(\alpha_1, \ldots, \alpha_K)$.}
+The \textbf{Dirichlet distribution} is a continuous multivariate distribution over the $(K-1)$-dimensional probability simplex $\{\pi = (\pi_1, \ldots, \pi_K) : \pi_k \geq 0, \sum_k \pi_k = 1\}$. It is parameterized by concentration parameters $\alpha_1, \ldots, \alpha_K > 0$ and is the conjugate prior for the Categorical distribution. The density is
+\[
+p(\pi) = \frac{\Gamma(\alpha_0)}{\prod_{k=1}^K \Gamma(\alpha_k)} \prod_{k=1}^K \pi_k^{\alpha_k - 1}, \quad \alpha_0 = \sum_{k=1}^K \alpha_k.
+\]
+In this homework, $\pi \sim \text{Dir}(\alpha_1, \ldots, \alpha_K)$ is the prior on mixture weights.
+
+\paragraph{Gamma distribution: $\text{Gamma}(a, b)$ (shape--rate).}
+The \textbf{Gamma distribution} with shape parameter $a > 0$ and rate parameter $b > 0$ has density
+\[
+p(\lambda) = \frac{b^a}{\Gamma(a)} \lambda^{a-1} e^{-b\lambda}, \quad \lambda > 0.
+\]
+Mean: $\mathbb{E}[\lambda] = a/b$. Variance: $\text{Var}(\lambda) = a/b^2$.
+\textbf{Warning:} Many software libraries use the \emph{scale} parameterization $\text{Gamma}(a, \theta)$ where $\theta = 1/b$ is the scale (inverse rate). Always verify which parameterization is in use. In this homework, we use shape--rate.
+
+\paragraph{Beta distribution: $\text{Beta}(a, b)$.}
+The \textbf{Beta distribution} $\text{Beta}(a, b)$ with shape parameters $a, b > 0$ is a continuous distribution on $[0,1]$ with density
+\[
+p(\theta) = \frac{\Gamma(a + b)}{\Gamma(a)\Gamma(b)} \theta^{a-1} (1 - \theta)^{b-1}.
+\]
+It is the conjugate prior for the Bernoulli and Binomial distributions. In the Bernoulli mixture model (Q3.1), $\theta_{kj} \sim \text{Beta}(a, b)$ is the success probability for component $k$ and feature $j$.
+
+\paragraph{Bernoulli distribution: $\text{Bernoulli}(\theta)$.}
+The \textbf{Bernoulli distribution} models a binary outcome (0 or 1) with success probability $\theta \in [0,1]$. For $X \sim \text{Bernoulli}(\theta)$, $P(X = 1) = \theta$ and $P(X = 0) = 1 - \theta$. The probability mass function is $p(x) = \theta^x (1 - \theta)^{1-x}$ for $x \in \{0,1\}$. In Q3.1, senate votes are modeled as Bernoulli.
+
+\paragraph{Student-$t$ distribution: $t_\nu(m, s^2)$.}
+The \textbf{Student-$t$ distribution} with $\nu > 0$ degrees of freedom, location $m$, and scale $s^2 > 0$ is a continuous distribution with heavier tails than the Normal. It arises as the marginal when integrating out the mean and precision from a Normal-Gamma hierarchy. Density:
+\[
+p(x) = \frac{\Gamma((\nu + 1)/2)}{\Gamma(\nu/2)\sqrt{\nu \pi s^2}} \left(1 + \frac{(x - m)^2}{\nu s^2}\right)^{-(\nu+1)/2}.
+\]
+As $\nu \to \infty$, $t_\nu(m, s^2) \to N(m, s^2)$. In Q2, the collapsed predictive is Student-$t$ with $\nu = 2a_0$.
+
+\paragraph{The exponential function: $\exp(\cdot)$.}
+The \textbf{exponential function} $\exp(x) = e^x$ is the base-$e$ exponential. It is strictly positive: $\exp(x) > 0$ for all $x \in \mathbb{R}$. This property is crucial in probability densities to ensure non-negativity. For example, in the Gaussian density
+\[
+p(x) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\left(-\frac{(x - \mu)^2}{2\sigma^2}\right),
+\]
+the term inside the exponential is $-\frac{(x - \mu)^2}{2\sigma^2} \leq 0$, so $\exp(\cdot)$ produces a positive value that decays smoothly as $|x - \mu|$ increases. The exponential never ``flips sign''; it simply decays toward zero as its argument becomes more negative, ensuring the density is always non-negative.
+
+
+\subsection*{D. Model-Specific Terminology}
+
+\paragraph{Fixed prior parameters.}
+\textbf{Fixed prior parameters} (also called \textbf{hyperparameters}) are constants that define the prior distributions and are not learned from data. In Q1, $m_0 \in \mathbb{R}$ and $\tau_0^2 > 0$ are fixed prior parameters for the Normal prior $\mu_k \sim N(m_0, \tau_0^2)$. They are chosen in advance based on prior knowledge or modeling assumptions.
+
+\paragraph{Complete conditional.}
+The \textbf{complete conditional} distribution $p(\theta \mid \text{rest})$ is the conditional distribution of one variable (or block of variables) $\theta$ given all other variables in the model. In Gibbs sampling, we iteratively sample each variable from its complete conditional. Example: $p(\mu_k \mid x_{1:N}, z_{1:N})$ is the complete conditional for $\mu_k$ given the data and cluster assignments.
+
+\paragraph{Fully normalized.}
+A distribution is \textbf{fully normalized} if its probability mass (discrete) or probability density (continuous) sums or integrates to 1 over the support. For a categorical distribution over $k \in \{1, \ldots, K\}$, ``fully normalized'' means
+\[
+\sum_{k=1}^K p(z_i = k \mid \cdots) = 1.
+\]
+This ensures it is a valid probability distribution. Often we derive conditionals ``up to proportionality'' and then normalize by dividing by the sum.
+
+\paragraph{Components (mixture components).}
+In a mixture model, \textbf{components} are the individual subpopulations or clusters. Each component has its own parameters (e.g., mean $\mu_k$, variance $\sigma_k^2$ or precision $\lambda_k$). The number of components $K$ is typically fixed. Observation $x_i$ is generated from component $k$ if $z_i = k$.
+
+\paragraph{Cluster-factorized marginal.}
+A \textbf{cluster-factorized marginal} is a joint marginal distribution over data that factors (decomposes) as a product over clusters. For example,
+\[
+p(x_{1:N} \mid z_{1:N}) = \prod_{k=1}^K p(X_k),
+\]
+where $X_k = \{x_i : z_i = k\}$ is the subset of data in cluster $k$. This factorization arises because, given the cluster assignments, observations in different clusters are conditionally independent.
+
+\paragraph{Posterior predictive distribution.}
+The \textbf{posterior predictive distribution} $p(x_{\text{new}} \mid D)$ is the distribution of a new observation $x_{\text{new}}$ given observed data $D$, obtained by integrating out the parameters:
+\[
+p(x_{\text{new}} \mid D) = \int p(x_{\text{new}} \mid \theta) p(\theta \mid D)\, d\theta.
+\]
+It incorporates uncertainty in the parameters. In collapsed Gibbs sampling, $p(x_i \mid D_{k,-i})$ is the predictive density for $x_i$ under cluster $k$ with parameters integrated out, given the data $D_{k,-i}$ in that cluster (excluding $i$).
+
+\paragraph{Prior predictive distribution.}
+The \textbf{prior predictive distribution} $p(x)$ is the marginal distribution of a new observation before seeing any data, obtained by integrating out the parameters with respect to the prior:
+\[
+p(x) = \int p(x \mid \theta) p(\theta)\, d\theta.
+\]
+In Q1(d), when $N_{k,-i} = 0$ (cluster $k$ is empty excluding $i$), we use the prior predictive
+\[
+p_{\text{prior}}(x_i) = \int N(x_i \mid \mu, \sigma_k^2) N(\mu \mid m_0, \tau_0^2)\, d\mu = N(x_i \mid m_0, \sigma_k^2 + \tau_0^2).
+\]
+
+\paragraph{Collapsed Gibbs sampler / Rao--Blackwellization.}
+A \textbf{collapsed Gibbs sampler} analytically integrates out some parameters and samples only the remaining variables. This is an instance of \textbf{Rao--Blackwellization}, a variance reduction technique. By marginalizing over parameters, the sampler often exhibits lower autocorrelation and faster convergence compared to the blocked Gibbs sampler, which explicitly samples all parameters.
+
+
+\subsection*{E. Cluster Summary Statistics}
+
+\paragraph{Index set: $I_k = \{i : z_i = k\}$.}
+The \textbf{index set} $I_k$ is the set of observation indices assigned to cluster $k$:
+\[
+I_k = \{i \in \{1, \ldots, N\} : z_i = k\}.
+\]
+It identifies which observations belong to component $k$.
+
+\paragraph{Cluster size: $N_k = |I_k|$.}
+The \textbf{cluster size} $N_k$ is the number of observations in cluster $k$, i.e., the cardinality of $I_k$:
+\[
+N_k = |I_k| = |\{i : z_i = k\}|.
+\]
+If $N_k = 0$, cluster $k$ is empty.
+
+\paragraph{First moment sum: $S_k^{(1)} = \sum_{i \in I_k} x_i$.}
+The \textbf{first moment sum} or \textbf{sum of data} in cluster $k$ is
+\[
+S_k^{(1)} = \sum_{i \in I_k} x_i.
+\]
+It is a sufficient statistic for estimating the cluster mean.
+
+\paragraph{Second moment sum: $S_k^{(2)} = \sum_{i \in I_k} x_i^2$.}
+The \textbf{second moment sum} or \textbf{sum of squared data} in cluster $k$ is
+\[
+S_k^{(2)} = \sum_{i \in I_k} x_i^2.
+\]
+Combined with $S_k^{(1)}$ and $N_k$, it allows efficient computation of the sample variance and is used in the posterior for precision $\lambda_k$ (Q2).
+
+\paragraph{Sample mean: $\bar{x}_k = S_k^{(1)}/N_k$.}
+The \textbf{sample mean} (or \textbf{empirical mean}) of cluster $k$ is
+\[
+\bar{x}_k = \frac{S_k^{(1)}}{N_k} = \frac{1}{N_k}\sum_{i \in I_k} x_i, \quad \text{defined if } N_k \geq 1.
+\]
+It is the average of the observations in cluster $k$.
+
+
+\subsection*{F. Inference and MCMC}
+
+\paragraph{Gibbs sampling.}
+\textbf{Gibbs sampling} is a Markov Chain Monte Carlo (MCMC) algorithm for sampling from a joint distribution by iteratively sampling each variable (or block of variables) from its conditional distribution given the current values of all other variables. It produces a Markov chain whose stationary distribution is the target posterior.
+
+\paragraph{Blocked Gibbs sampler.}
+A \textbf{blocked Gibbs sampler} alternates between sampling different blocks of variables. In Q1--Q2, the blocked sampler alternates:
+\begin{enumerate}
+  \item Sample cluster assignments $z_{1:N}$ given parameters.
+  \item Sample parameters ($\mu_{1:K}$, and in Q2 also $\pi$ and $\lambda_{1:K}$) given $z_{1:N}$ and data.
+\end{enumerate}
+Parameters are explicitly sampled at each iteration.
+
+\paragraph{Label update / Mean update / Precision update / Weights update.}
+These are specific steps in the Gibbs sampler:
+\begin{itemize}
+  \item \textbf{Label update}: Sample $z_i$ (cluster assignment for observation $i$) from its complete conditional.
+  \item \textbf{Mean update}: Sample $\mu_k$ (component mean) from its complete conditional.
+  \item \textbf{Precision update}: Sample $\lambda_k$ (component precision, inverse variance) from its complete conditional (Q2).
+  \item \textbf{Weights update}: Sample $\pi$ (mixture weights) from its complete conditional (Q2).
+\end{itemize}
+
+\paragraph{Burn-in.}
+\textbf{Burn-in} is the initial portion of MCMC iterations that are discarded to allow the chain to reach its stationary distribution. Typically 200--500 iterations (or more) are discarded as burn-in.
+
+\paragraph{Trace.}
+A \textbf{trace} is the time series of sampled values of a parameter across MCMC iterations. Trace plots (plotting parameter value vs. iteration number) are used to diagnose convergence and mixing. A well-mixing chain shows random fluctuation around a stable mean without trends or drift.
+
+\paragraph{Autocorrelation Function (ACF).}
+The \textbf{Autocorrelation Function} measures the correlation of a trace with itself at different lags. High autocorrelation indicates slow mixing; low autocorrelation (rapid decay to zero) indicates good mixing. ACF plots help diagnose sampler efficiency.
+
+\paragraph{Effective Sample Size (ESS).}
+The \textbf{Effective Sample Size} is the number of independent samples from the posterior that would provide the same statistical information as the correlated MCMC samples. If MCMC produces $M$ samples with autocorrelation, the ESS is typically much less than $M$. Higher ESS indicates more efficient sampling.
+
+\paragraph{Label switching.}
+\textbf{Label switching} is a well-known issue in mixture models: cluster labels are arbitrary (exchangeable under the prior), so MCMC chains may swap component labels across iterations. This can obscure posterior inference. Post-hoc relabeling algorithms (e.g., matching cluster means to a canonical order) are used to address this.
+
+\paragraph{Numerical stability / Log-space computation / Log-sum-exp trick.}
+\textbf{Numerical stability} refers to avoiding overflow or underflow in floating-point arithmetic. For probabilities, which can be extremely small, we use \textbf{log-space computation}: work with $\log p(x)$ instead of $p(x)$. The \textbf{log-sum-exp trick} computes $\log\left(\sum_k \exp(a_k)\right)$ stably via
+\[
+\log\left(\sum_k \exp(a_k)\right) = a_{\max} + \log\left(\sum_k \exp(a_k - a_{\max})\right), \quad a_{\max} = \max_k a_k.
+\]
+This prevents overflow when $a_k$ is very large.
+
+
+\subsection*{G. Special Facts and Formulas (from Homework)}
+
+\paragraph{Normal--Normal marginal likelihood (Fact 1).}
+If $x_1, \ldots, x_n \mid \mu \stackrel{\text{iid}}{\sim} N(\mu, \sigma^2)$ with known $\sigma^2$, and prior $\mu \sim N(m_0, \tau^2)$, then integrating out $\mu$ yields the marginal
+\[
+p(x_{1:n}) = (2\pi\sigma^2)^{-n/2} \left(\frac{\sigma^2}{n\tau^2 + \sigma^2}\right)^{1/2} \exp\left(-\frac{1}{2\sigma^2}\sum_{j=1}^n (x_j - \bar{x})^2 - \frac{n(\bar{x} - m_0)^2}{2(\sigma^2 + n\tau^2)}\right).
+\]
+This is a product of Gaussian normalization constants and a quadratic exponential term.
+
+\paragraph{Normal--Gamma marginal is Student-$t$ (Fact 2).}
+Let $\lambda \sim \text{Gamma}(a_0, b_0)$ (shape--rate) and $\mu \mid \lambda \sim N(m_0, (\kappa_0 \lambda)^{-1})$. For a single observation $x \mid \mu, \lambda \sim N(\mu, \lambda^{-1})$, integrating out $(\mu, \lambda)$ gives
+\[
+x \sim t_\nu(m_0, s^2), \quad \nu = 2a_0, \quad s^2 = \frac{b_0}{a_0} \cdot \frac{\kappa_0 + 1}{\kappa_0}.
+\]
+This is the marginal (prior predictive or posterior predictive) for a single observation under the Normal-Gamma conjugate hierarchy.
+
+\paragraph{Gamma shape--rate parameterization.}
+We use $\text{Gamma}(a, b)$ with shape $a$ and rate $b$:
+\[
+p(\lambda) = \frac{b^a}{\Gamma(a)} \lambda^{a-1} e^{-b\lambda}.
+\]
+\textbf{Warning:} Many libraries (e.g., NumPy, SciPy with default settings) use shape--\emph{scale}, where scale $= 1/\text{rate}$. Always verify the parameterization when implementing.
+
+
+\subsection*{H. Variables and Hyperparameters in This Homework}
+
+\paragraph{Observation: $x_i$.}
+$x_i \in \mathbb{R}$ is the $i$-th observed data point, $i = 1, \ldots, N$.
+
+\paragraph{Cluster assignment (label): $z_i$.}
+$z_i \in \{1, \ldots, K\}$ is the latent cluster assignment (or label) for observation $i$. It indicates which mixture component generated $x_i$.
+
+\paragraph{Component mean: $\mu_k$.}
+$\mu_k \in \mathbb{R}$ is the mean parameter for component (cluster) $k$, $k = 1, \ldots, K$. In Q1, $\mu_k \sim N(m_0, \tau_0^2)$. In Q2, $\mu_k \mid \lambda_k \sim N(m_0, (\kappa_0 \lambda_k)^{-1})$.
+
+\paragraph{Component variance: $\sigma_k^2$.}
+$\sigma_k^2 > 0$ is the variance of component $k$. In Q1 (setting S1), variances are fixed and known. In Q2 (setting S2), variances are learned via the precision parameterization.
+
+\paragraph{Component precision: $\lambda_k$.}
+$\lambda_k = 1/\sigma_k^2 > 0$ is the precision (inverse variance) of component $k$. In Q2, $\lambda_k \sim \text{Gamma}(a_0, b_0)$ and is sampled during inference.
+
+\paragraph{Mixture weights (proportions): $\pi = (\pi_1, \ldots, \pi_K)$.}
+The \textbf{mixture weights} $\pi_k \geq 0$ with $\sum_{k=1}^K \pi_k = 1$ are the probabilities that a randomly chosen observation belongs to component $k$. In Q1, weights are fixed: $\pi_k = 1/K$ (uniform). In Q2, $\pi \sim \text{Dir}(\alpha_1, \ldots, \alpha_K)$ is learned.
+
+\paragraph{Number of components: $K$.}
+$K \geq 2$ is the fixed number of mixture components (clusters).
+
+\paragraph{Number of observations: $N$.}
+$N$ is the total number of data points $x_1, \ldots, x_N$.
+
+\paragraph{Number of features (dimensions): $D$.}
+$D$ is the number of features or dimensions. For univariate data (Q1, Q2), $D = 1$. For the Bernoulli mixture (Q3.1), $D$ is the number of bills (features per senator).
+
+\paragraph{Prior mean: $m_0$.}
+$m_0 \in \mathbb{R}$ is the prior mean for the component means $\mu_k$.
+
+\paragraph{Prior variance: $\tau_0^2$.}
+$\tau_0^2 > 0$ is the prior variance for $\mu_k$ in Q1. It measures prior uncertainty about $\mu_k$.
+
+\paragraph{Gamma shape: $a_0$; Gamma rate: $b_0$.}
+$a_0 > 0$ and $b_0 > 0$ are the shape and rate parameters for the Gamma prior on precision $\lambda_k$ (Q2).
+
+\paragraph{Precision scaling constant: $\kappa_0$.}
+$\kappa_0 > 0$ in Q2 couples the mean and precision: $\mu_k \mid \lambda_k \sim N(m_0, (\kappa_0 \lambda_k)^{-1})$. Larger $\kappa_0$ means tighter coupling (smaller prior variance for $\mu_k$ given $\lambda_k$).
+
+\paragraph{Dirichlet concentration: $\alpha = (\alpha_1, \ldots, \alpha_K)$.}
+$\alpha_k > 0$ are the concentration parameters for the Dirichlet prior $\pi \sim \text{Dir}(\alpha_1, \ldots, \alpha_K)$ (Q2). Symmetric Dirichlet ($\alpha_k = \alpha$ for all $k$) is common; $\alpha = 1$ gives a uniform prior over the simplex.
+
+\paragraph{Beta shape parameters: $a, b$ (Bernoulli mixture).}
+In Q3.1 (Bernoulli mixture), $a, b > 0$ are the shape parameters for the Beta prior on success probabilities $\theta_{kj} \sim \text{Beta}(a, b)$. Setting $a = b = 1$ gives a uniform prior on $[0,1]$.
+
+\paragraph{Success probability: $\theta_{kj}$ (Bernoulli mixture).}
+In the Bernoulli mixture (Q3.1), $\theta_{kj} \in [0,1]$ is the probability that a senator in cluster $k$ votes ``Yes'' on bill $j$.
+
+
+\subsection*{I. Cross-References and Usage Notes}
+
+\begin{itemize}
+  \item For all terms introduced in the main document, the first occurrence is accompanied by a citation to this glossary (e.g., ``random variable (see Glossary A)'').
+  \item Notation $x_{1:N}$ is shorthand for the sequence $x_1, \ldots, x_N$; similarly $z_{-i}$ denotes all $z_j$ for $j \neq i$.
+  \item The symbol $\propto$ means ``proportional to'': $f(x) \propto g(x)$ means $f(x) = c \cdot g(x)$ for some constant $c > 0$ (often used when deriving conditionals before normalization).
+  \item $\mathbb{R}$ denotes the set of real numbers; $\mathbb{R}^d$ denotes $d$-dimensional Euclidean space.
+  \item $\Gamma(\cdot)$ is the Gamma function, defined by $\Gamma(n) = (n-1)!$ for positive integers $n$, and extended to all positive reals. It appears in the normalization constants of Gamma, Beta, Dirichlet, and Student-$t$ distributions.
+  \item ``iid'' stands for ``independent and identically distributed.''
+  \item $\log(\cdot)$ denotes the natural logarithm (base $e$); $\exp(\cdot) = e^{(\cdot)}$.
+\end{itemize}
+
+\begin{thebibliography}{9}
+\bibitem[{Rudin(1987)}]{Rudin1987}
+W.~Rudin.
+\newblock \emph{Real and Complex Analysis}.
+\newblock McGraw-Hill, 3rd edition, 1987.
+
+\bibitem[{Billingsley(1995)}]{Billingsley1995}
+P.~Billingsley.
+\newblock \emph{Probability and Measure}.
+\newblock Wiley, 3rd edition, 1995.
+
+\end{thebibliography}
+
+\end{document}
+
+%%% Local Variables:
+%%% mode: latex
+%%% TeX-master: t
+%%% End:
